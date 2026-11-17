@@ -18,11 +18,11 @@ const TIMIDITY_SOUND_FONT: &[u8] = include_bytes!("../../resources/TimGM6mb.sf2"
 
 pub struct AudioPlayer {
     is_playing: bool,
-    song: Arc<Song>,                             // Song to play (shared with app)
-    stream: Option<OutputStream>,                // Audio output stream (not Send/Sync)
-    sequencer: Arc<Mutex<MidiSequencer>>,        // Need a handle to reset sequencer
+    song: Option<Arc<Song>>,              // Present for GP measure navigation
+    stream: Option<OutputStream>,         // Audio output stream (not Send/Sync)
+    sequencer: Arc<Mutex<MidiSequencer>>, // Need a handle to reset sequencer
     player_params: Arc<Mutex<MidiPlayerParams>>, // Use to communicate play changes to sequencer
-    synthesizers: Arc<Mutex<Vec<Synthesizer>>>,  // One synth per track for TBT
+    synthesizers: Arc<Mutex<Vec<Synthesizer>>>, // One synth per track for TBT
     keep_ready: bool,
     tbt_track_count: Option<usize>,
     sound_font: Arc<SoundFont>,    // Sound font for synthesizer
@@ -39,7 +39,7 @@ impl AudioPlayer {
     ) -> Self {
         let events = MidiBuilder::new().build_for_song(&song);
         Self::new_with_events(
-            song,
+            Some(song),
             song_tempo,
             tempo_percentage,
             sound_font_file,
@@ -61,7 +61,28 @@ impl AudioPlayer {
     ) -> Self {
         assert!(track_count > 0);
         Self::new_with_events(
-            song,
+            Some(song),
+            song_tempo,
+            tempo_percentage,
+            sound_font_file,
+            beat_sender,
+            events,
+            Some(track_count),
+        )
+    }
+
+    /// Initialize TabIt playback without a source score or GP measure navigation.
+    pub fn new_from_tbt_events(
+        song_tempo: u32,
+        tempo_percentage: u32,
+        sound_font_file: Option<PathBuf>,
+        beat_sender: Arc<Sender<u32>>,
+        events: Vec<MidiEvent>,
+        track_count: usize,
+    ) -> Self {
+        assert!(track_count > 0);
+        Self::new_with_events(
+            None,
             song_tempo,
             tempo_percentage,
             sound_font_file,
@@ -72,7 +93,7 @@ impl AudioPlayer {
     }
 
     fn new_with_events(
-        song: Arc<Song>,
+        song: Option<Arc<Song>>,
         song_tempo: u32,
         tempo_percentage: u32,
         sound_font_file: Option<PathBuf>,
@@ -256,7 +277,10 @@ impl AudioPlayer {
 
     pub fn focus_measure(&self, measure_id: usize) {
         log::debug!("Focus audio player on measure:{measure_id}");
-        let measure = &self.song.measure_headers[measure_id];
+        let Some(song) = &self.song else {
+            return;
+        };
+        let measure = &song.measure_headers[measure_id];
         let measure_start_tick = measure.start;
         let tempo = measure.tempo.value;
 
@@ -529,6 +553,57 @@ fn apply_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn event_only_player_keeps_trace_and_transport() {
+        let events = vec![MidiEvent::new_note_on(960, 0, 45, 95, 0)];
+        let (sender, _rx) = tokio::sync::watch::channel(0);
+        let mut player =
+            AudioPlayer::new_from_tbt_events(120, 100, None, Arc::new(sender), events.clone(), 2);
+        assert_eq!(player.event_trace(), events);
+        player.seek_to_tick(120);
+        assert_eq!(player.get_current_tick(), 120);
+        player.set_track_muted(1, true);
+        assert!(player.is_track_muted(1));
+        player.focus_measure(usize::MAX);
+        assert_eq!(player.get_current_tick(), 120);
+        assert_eq!(player.player_params.lock().unwrap().adjusted_tempo(), 120);
+        assert_eq!(player.event_trace(), events);
+    }
+
+    #[test]
+    fn legacy_player_measure_focus_keeps_tick_and_tempo_behavior() {
+        use crate::parser::song_parser::{MeasureHeader, Tempo};
+        let song = Arc::new(Song {
+            measure_headers: vec![MeasureHeader {
+                start: 1920,
+                tempo: Tempo {
+                    value: 87,
+                    name: None,
+                },
+                ..MeasureHeader::default()
+            }],
+            ..Song::default()
+        });
+        let (sender, _rx) = tokio::sync::watch::channel(0);
+        let player = AudioPlayer::new_with_tbt_events(
+            song.clone(),
+            120,
+            100,
+            None,
+            Arc::new(sender),
+            vec![],
+            2,
+        );
+        player.focus_measure(0);
+        assert_eq!(player.get_current_tick(), 1920);
+        assert_eq!(player.player_params.lock().unwrap().adjusted_tempo(), 87);
+        let (sender, _rx) = tokio::sync::watch::channel(0);
+        let player = AudioPlayer::new(song, 120, 100, None, Arc::new(sender));
+        player.focus_measure(0);
+        assert_eq!(player.get_current_tick(), 1920);
+        assert_eq!(player.player_params.lock().unwrap().adjusted_tempo(), 87);
+    }
 
     #[test]
     fn opening_and_idling_the_output_preserves_the_first_score_sample() {
