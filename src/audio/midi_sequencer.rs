@@ -45,7 +45,9 @@ impl MidiSequencer {
     /// the rest are due; a position beyond the last event moves back to it,
     /// with nothing left to deliver.
     pub fn replace_events(&mut self, sorted_events: Vec<MidiEvent>) -> Vec<MidiEvent> {
-        assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
+        // `PreparedScore` checks the order when it is built; this runs with
+        // the sequencer locked.
+        debug_assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
         let tick = self.current_tick;
         self.next_event = sorted_events.partition_point(|event| event.tick < tick);
         let end = sorted_events.last().map_or(0, |event| event.tick);

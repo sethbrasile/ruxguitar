@@ -31,8 +31,10 @@ pub struct AudioPlayer {
     player_params: Arc<Mutex<MidiPlayerParams>>, // Use to communicate play changes to sequencer
     synthesizers: Arc<Mutex<Vec<Synthesizer>>>, // One synth per track for TBT
     keep_ready: bool,
-    output_unavailable: bool, // Every open fails, for tests without a device
-    sound_font: Arc<SoundFont>, // Sound font for synthesizer
+    // No device is opened: set by `set_output_unavailable` or by attaching
+    // an offline output. Every open then fails with "audio device not found".
+    devices_disabled: bool,
+    sound_font: Arc<SoundFont>,    // Sound font for synthesizer
     beat_sender: Arc<Sender<u32>>, // Notify beat changes
 }
 
@@ -125,7 +127,7 @@ impl AudioPlayer {
             score,
             stream: None,
             keep_ready: false,
-            output_unavailable: false,
+            devices_disabled: false,
             sequencer,
             player_params,
             synthesizers,
@@ -201,7 +203,7 @@ impl AudioPlayer {
             self.synthesizers.lock().unwrap().clear();
         }
         if self.stream.is_none() {
-            if self.output_unavailable {
+            if self.devices_disabled {
                 return Err(AudioStreamError::CpalDeviceNotFount);
             }
             self.stream = Some(new_output_stream(self)?);
@@ -213,6 +215,10 @@ impl AudioPlayer {
     /// a device would call. It has the same transport gate and renderer as
     /// a device output, no warm-up, and renders `channels` interleaved
     /// channels at `sample_rate`. It replaces any current output, stopped.
+    ///
+    /// From then on this player never opens a device. After the offline
+    /// output fails, opening one fails with "audio device not found" until
+    /// another offline output is attached.
     #[doc(hidden)]
     #[allow(clippy::type_complexity)] // the contract's signature
     pub fn attach_offline_output(
@@ -220,6 +226,7 @@ impl AudioPlayer {
         sample_rate: u32,
         channels: usize,
     ) -> Box<dyn FnMut(&mut [f32]) + Send> {
+        self.devices_disabled = true;
         if let Some(previous) = self.stream.take() {
             *previous.playing.lock().unwrap() = false;
         }
@@ -241,7 +248,7 @@ impl AudioPlayer {
     #[doc(hidden)]
     #[allow(clippy::missing_const_for_fn)]
     pub fn set_output_unavailable(&mut self) {
-        self.output_unavailable = true;
+        self.devices_disabled = true;
     }
 
     /// Report the current output gone, as a device does when it disappears.
@@ -1263,6 +1270,41 @@ mod tests {
     }
 
     #[test]
+    fn replacing_reduces_the_track_count() {
+        let program = |track: usize, number| {
+            MidiEvent::new_midi_message(1, track, track as i32, 0xC0, number, 0)
+        };
+        // Track 2 holds an organ note through the swap; track 0 plays later.
+        let mut original = vec![program(0, 0), program(1, 0), program(2, 19)];
+        original.push(MidiEvent::new_note_on(960, 2, 60, 100, 2));
+        original.push(MidiEvent::new_note_off(50_000, 2, 60, 2));
+        let original = PreparedScore::from_tbt_events(original, 3, 160);
+        let (mut p, mut output) = offline_player(original, 100);
+        p.play().unwrap();
+        let held = render_past(&p, &mut output, 2_000);
+        assert!(peak(&held[held.len() - 960..]) > 1e-2, "track 2 sounds");
+
+        let edited = PreparedScore::from_tbt_events(
+            vec![
+                program(0, 0),
+                program(1, 0),
+                MidiEvent::new_note_on(3_000, 0, 60, 100, 0),
+                MidiEvent::new_note_off(3_400, 0, 60, 0),
+            ],
+            2,
+            160,
+        );
+        let tick = p.get_current_tick();
+        p.replace_score(edited.clone()).unwrap();
+        assert_eq!(p.event_trace(), edited.events());
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 2);
+        assert!(p.is_playing());
+        let after = render_seconds(&mut output, 2.);
+        assert!(p.get_current_tick() > tick);
+        assert!(peak(&after) > 1e-2, "track 0 plays its note");
+    }
+
+    #[test]
     fn replacing_across_score_kinds_is_refused() {
         let gp_events = vec![
             MidiEvent::new_note_on(960, 0, 60, 100, 0),
@@ -1339,6 +1381,11 @@ mod tests {
         assert!(!p.is_playing());
         p.pause();
         assert!(p.output_failed());
+        // A player with an offline output never falls back to a device.
+        let err = p.play().unwrap_err();
+        assert!(err.contains("audio device not found"), "{err}");
+        assert!(!p.is_playing());
+        assert!(p.stream.is_none());
 
         let mut output = p.attach_offline_output(RATE, STEREO);
         assert!(!p.output_failed());
@@ -1406,7 +1453,38 @@ mod tests {
     }
 
     #[test]
-    fn a_seek_driven_loop_keeps_tempo_and_releases_voices() {
+    fn a_seek_releases_a_held_note() {
+        // A church organ note held across B, released only after it; the
+        // region from A has no event for its key within the render below.
+        const A: u32 = 1_000;
+        const B: u32 = 5_000;
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                MidiEvent::new_midi_message(1, 0, 0, 0xC0, 19, 0),
+                MidiEvent::new_note_on(4_000, 0, 72, 100, 0),
+                MidiEvent::new_note_off(8_000, 0, 72, 0),
+            ],
+            1,
+            30,
+        );
+        let (mut p, mut output) = offline_player(score, 100);
+        p.seek_to_tick(3_000);
+        p.play().unwrap();
+        let held = render_past(&p, &mut output, B);
+        assert!(peak(&held[held.len() - 960..]) > 1e-2, "the note sounds");
+
+        p.seek_to_tick(A);
+        // 5 s at 30 BPM is 2,400 ticks: the cursor stays before 4,000.
+        let after = render_seconds(&mut output, 5.);
+        assert!(p.get_current_tick() < 4_000);
+        assert!(peak(last_half_second(&after)) < 1e-4);
+    }
+
+    /// Loops A..B across a tempo change at each speed. Only the tempo is
+    /// asserted: every note here is short and the score's own note-offs
+    /// release it, so voice release on a seek is `a_seek_releases_a_held_note`.
+    #[test]
+    fn a_seek_driven_loop_keeps_the_tempo_at_every_wrap() {
         const A: u32 = 15_840;
         const B: u32 = 17_280;
         for speed in [50, 100, 150] {
@@ -1427,7 +1505,8 @@ mod tests {
             }
             assert!(wraps > 10, "{speed}%: {wraps} wraps");
 
-            // Render the voices themselves: the player's own gate is closed.
+            // The loop ends quiet. Render the voices themselves: the player's
+            // own gate is closed. The run plays on to the score's note-offs.
             p.pause();
             let mut tail = output_callback(&p, Arc::new(Mutex::new(true)), RATE, 1, 0);
             let mut samples = vec![f32::NAN; 5 * RATE as usize];
