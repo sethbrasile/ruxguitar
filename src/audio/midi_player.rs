@@ -16,6 +16,13 @@ use tokio::sync::watch::Sender;
 /// Default sound font file is embedded in the binary (6MB)
 const TIMIDITY_SOUND_FONT: &[u8] = include_bytes!("../../resources/TimGM6mb.sf2");
 
+/// Lock order: the output callback holds the transport gate (`playing`) and,
+/// while it is open, nests `player_params` -> `sequencer` -> `synthesizers`.
+/// Player methods never nest those three: each is released before the next
+/// is taken. To change the cursor, tempo and voices together, a method
+/// either holds the gate throughout (seek, score replacement) or closes it
+/// first (stop), so the callback cannot see a half-made change; voice
+/// initialization runs only while the gate is closed.
 pub struct AudioPlayer {
     is_playing: bool,
     score: PreparedScore,         // Events, tempo and channel-state indexes
@@ -24,7 +31,8 @@ pub struct AudioPlayer {
     player_params: Arc<Mutex<MidiPlayerParams>>, // Use to communicate play changes to sequencer
     synthesizers: Arc<Mutex<Vec<Synthesizer>>>, // One synth per track for TBT
     keep_ready: bool,
-    sound_font: Arc<SoundFont>,    // Sound font for synthesizer
+    output_unavailable: bool, // Every open fails, for tests without a device
+    sound_font: Arc<SoundFont>, // Sound font for synthesizer
     beat_sender: Arc<Sender<u32>>, // Notify beat changes
 }
 
@@ -117,6 +125,7 @@ impl AudioPlayer {
             score,
             stream: None,
             keep_ready: false,
+            output_unavailable: false,
             sequencer,
             player_params,
             synthesizers,
@@ -133,11 +142,14 @@ impl AudioPlayer {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.is_playing
-            && self
-                .stream
-                .as_ref()
-                .is_some_and(|s| !s.failed.load(Ordering::Relaxed))
+        self.is_playing && self.stream.is_some() && !self.output_failed()
+    }
+
+    /// An output exists and its device reported that it is gone.
+    pub fn output_failed(&self) -> bool {
+        self.stream
+            .as_ref()
+            .is_some_and(|s| s.failed.load(Ordering::Relaxed))
     }
 
     /// The ordered trace currently held by the production sequencer.
@@ -183,26 +195,70 @@ impl AudioPlayer {
     }
 
     fn open_output(&mut self) -> Result<(), AudioStreamError> {
-        if self
-            .stream
-            .as_ref()
-            .is_some_and(|s| s.failed.load(Ordering::Relaxed))
-        {
+        if self.output_failed() {
             self.stream.take();
             self.is_playing = false;
             self.synthesizers.lock().unwrap().clear();
         }
         if self.stream.is_none() {
+            if self.output_unavailable {
+                return Err(AudioStreamError::CpalDeviceNotFount);
+            }
             self.stream = Some(new_output_stream(self)?);
         }
         Ok(())
+    }
+
+    /// Install an output with no device behind it and return the callback
+    /// a device would call. It has the same transport gate and renderer as
+    /// a device output, no warm-up, and renders `channels` interleaved
+    /// channels at `sample_rate`. It replaces any current output, stopped.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)] // the contract's signature
+    pub fn attach_offline_output(
+        &mut self,
+        sample_rate: u32,
+        channels: usize,
+    ) -> Box<dyn FnMut(&mut [f32]) + Send> {
+        if let Some(previous) = self.stream.take() {
+            *previous.playing.lock().unwrap() = false;
+        }
+        self.is_playing = false;
+        // Voices are built for an output's sample rate.
+        self.synthesizers.lock().unwrap().clear();
+        let playing = Arc::new(Mutex::new(false));
+        let callback = output_callback(self, playing.clone(), sample_rate, channels, 0);
+        self.stream = Some(OutputStream {
+            stream: None,
+            sample_rate,
+            playing,
+            failed: Arc::new(AtomicBool::new(false)),
+        });
+        Box::new(callback)
+    }
+
+    /// Make every later output open fail with "audio device not found".
+    #[doc(hidden)]
+    #[allow(clippy::missing_const_for_fn)]
+    pub fn set_output_unavailable(&mut self) {
+        self.output_unavailable = true;
+    }
+
+    /// Report the current output gone, as a device does when it disappears.
+    #[doc(hidden)]
+    pub fn mark_output_failed(&self) {
+        if let Some(output) = &self.stream {
+            output.failed.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn stop(&mut self) {
         if let Some(output) = &self.stream {
             *output.playing.lock().unwrap() = false;
         }
-        if !self.keep_ready {
+        // Release an idle device. An offline output is never reopened by the
+        // player, so it stays.
+        if !self.keep_ready && self.stream.as_ref().is_some_and(|s| s.stream.is_some()) {
             self.stream.take();
         }
         self.is_playing = false;
@@ -214,56 +270,77 @@ impl AudioPlayer {
         self.synthesizers.lock().unwrap().clear();
     }
 
-    pub fn toggle_play(&mut self) {
-        if let Err(err) = self.open_output() {
-            log::error!("Failed to open audio stream: {err}");
-            return;
+    /// Start playback at the cursor, opening the output first if needed.
+    /// Returns the reason when no output could be opened or started; the
+    /// player is then not playing. Does nothing when already playing.
+    pub fn play(&mut self) -> Result<(), String> {
+        if self.is_playing() {
+            return Ok(());
         }
+        self.open_output().map_err(|err| err.to_string())?;
         let output = self.stream.as_ref().unwrap();
-        if self.is_playing {
-            *output.playing.lock().unwrap() = false;
-            self.is_playing = false;
-            if !self.keep_ready {
-                if let Err(err) = output.stream.pause() {
-                    log::error!("Failed to pause audio stream: {err}");
-                }
-            }
-            return;
-        }
 
+        // The gate is closed here, so the callback renders silence and
+        // touches no other lock while the voices are set up.
         self.initialize_voices_if_needed(output.sample_rate);
         if !self.keep_ready {
-            if let Err(err) = output.stream.play() {
-                log::error!("Failed to start audio stream: {err}");
-                return;
+            if let Some(stream) = &output.stream {
+                stream
+                    .play()
+                    .map_err(|e| AudioStreamError::StreamPlayError(e.to_string()).to_string())?;
             }
         }
         *output.playing.lock().unwrap() = true;
         self.is_playing = true;
+        Ok(())
     }
 
+    /// Hold the score at the cursor. Never opens or reopens an output.
+    pub fn pause(&mut self) {
+        if let Some(output) = &self.stream {
+            *output.playing.lock().unwrap() = false;
+            if self.is_playing && !self.keep_ready {
+                if let Some(stream) = &output.stream {
+                    if let Err(err) = stream.pause() {
+                        log::error!("Failed to pause audio stream: {err}");
+                    }
+                }
+            }
+        }
+        self.is_playing = false;
+    }
+
+    pub fn toggle_play(&mut self) {
+        if self.is_playing() {
+            self.pause();
+        } else if let Err(err) = self.play() {
+            log::error!("Failed to start audio playback: {err}");
+        }
+    }
+
+    /// Build the voices for a new playback run, if there are none, with
+    /// the tempo and channel state at the cursor. Call only while the
+    /// transport gate is closed: the cursor must not move in between.
     fn initialize_voices_if_needed(&self, sample_rate: u32) {
-        let mut synthesizer_guard = self.synthesizers.lock().unwrap();
-        if !synthesizer_guard.is_empty() {
+        if !self.synthesizers.lock().unwrap().is_empty() {
             return;
         }
-        *synthesizer_guard = (0..self.score.track_count().unwrap_or(1))
-            .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
-            .collect();
-
-        // A new playback run has fresh voices. Restore the tempo, controller and
-        // instrument changes before a start at the cursor. The renderer handles
-        // the cursor tick itself.
+        // Take each lock on its own, never nested (see `AudioPlayer`). The
+        // renderer fires the events at the cursor tick itself.
         let tick = self.sequencer.lock().unwrap().get_tick();
-        replay_channel_state(
-            &mut synthesizer_guard,
-            self.score.state_before(tick),
-            self.score.track_count().is_some(),
-        );
         self.player_params
             .lock()
             .unwrap()
             .set_tempo(self.score.tempo_at(tick));
+        let mut synthesizers: Vec<_> = (0..self.score.track_count().unwrap_or(1))
+            .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
+            .collect();
+        replay_channel_state(
+            &mut synthesizers,
+            self.score.state_before(tick),
+            self.score.track_count().is_some(),
+        );
+        *self.synthesizers.lock().unwrap() = synthesizers;
     }
 
     pub fn focus_measure(&self, measure_id: usize) {
@@ -300,15 +377,75 @@ impl AudioPlayer {
     /// left for the renderer to fire.
     pub fn seek_to_tick(&mut self, tick: u32) {
         // Exclude the callback while changing tempo, cursor and voices. Each
-        // lock below is released before the next is taken, so this cannot
-        // invert the callback's params -> sequencer -> synthesizers order.
+        // lock below is released before the next is taken (see `AudioPlayer`).
         let _transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
+        self.sequencer.lock().unwrap().set_tick(tick);
+        self.restore_state_before(tick);
+    }
+
+    /// Swap in an edited score without rebuilding the player.
+    ///
+    /// The cursor stays where it is, clamped to the new score's end, and the
+    /// transport, speed, mutes and solo are kept. Events before the cursor
+    /// are not fired again. Held notes are released and every channel gets
+    /// the tempo and state the new score gives the cursor, as a seek does.
+    /// A change between Guitar Pro and TabIt is refused: an open output
+    /// routes events by the kind it was opened for.
+    pub fn replace_score(&mut self, score: PreparedScore) -> Result<(), String> {
+        if score.track_count().is_some() != self.score.track_count().is_some() {
+            return Err("score kind changed".to_string());
+        }
+        let events = score.events().to_vec();
+        // Voices for TabIt tracks the edit added, built before the callback
+        // is held off. None exist before the first play.
+        let voice_count = score.track_count().unwrap_or(1);
+        let (current_count, sample_rate) = {
+            let synthesizers = self.synthesizers.lock().unwrap();
+            let rate = synthesizers
+                .first()
+                .map(|s| u32::try_from(s.get_sample_rate()).unwrap());
+            (synthesizers.len(), rate)
+        };
+        let added: Vec<_> = match sample_rate {
+            Some(rate) => (current_count..voice_count)
+                .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), rate))
+                .collect(),
+            None => Vec::new(),
+        };
+
+        // Exclude the callback for the whole swap. Each lock below is
+        // released before the next is taken (see `AudioPlayer`).
+        let transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
+        let previous = std::mem::replace(&mut self.score, score);
+        // Everything before the old cursor has been played, even where the
+        // cursor is clamped back to a shorter score's end.
+        let (played_before, replaced) = {
+            let mut sequencer = self.sequencer.lock().unwrap();
+            let tick = sequencer.get_tick();
+            (tick, sequencer.replace_events(events))
+        };
+        {
+            let mut synthesizers = self.synthesizers.lock().unwrap();
+            if !synthesizers.is_empty() {
+                synthesizers.truncate(voice_count);
+                synthesizers.extend(added);
+            }
+        }
+        self.restore_state_before(played_before);
+        // Free the old score once the callback may run again.
+        drop(transport);
+        drop((previous, replaced));
+        Ok(())
+    }
+
+    /// Release held notes and install the tempo and channel state the score
+    /// gives a start at `tick`. Events at `tick` itself are the renderer's.
+    /// The caller excludes the callback.
+    fn restore_state_before(&self, tick: u32) {
         self.player_params
             .lock()
             .unwrap()
             .set_tempo(self.score.tempo_at(tick));
-        self.sequencer.lock().unwrap().set_tick(tick);
-
         // Ringing notes release naturally; none is struck again.
         let mut synthesizer_guard = self.synthesizers.lock().unwrap();
         for synthesizer in synthesizer_guard.iter_mut() {
@@ -362,7 +499,7 @@ enum AudioStreamError {
 }
 
 struct OutputStream {
-    stream: cpal::Stream,
+    stream: Option<cpal::Stream>, // None for an offline output
     sample_rate: u32,
     playing: Arc<Mutex<bool>>,
     failed: Arc<AtomicBool>,
@@ -396,15 +533,6 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     );
 
     let channels = usize::from(stream_config.channels);
-    let render = output_renderer(
-        player.sequencer.clone(),
-        player.player_params.clone(),
-        player.synthesizers.clone(),
-        player.score.track_count().is_some(),
-        player.beat_sender.clone(),
-        sample_rate,
-        channels,
-    );
     let playing = Arc::new(Mutex::new(false));
     // An immediate Play on a newly opened score may arrive during HDMI wake.
     // Allow half a second of silent output from open, including time already
@@ -414,7 +542,13 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     } else {
         0
     };
-    let mut render = transport_output(render, playing.clone(), warmup_frames * channels);
+    let mut render = output_callback(
+        player,
+        playing.clone(),
+        sample_rate,
+        channels,
+        warmup_frames * channels,
+    );
     let failed = Arc::new(AtomicBool::new(false));
     let failed_callback = failed.clone();
     let err_fn = move |err| {
@@ -436,11 +570,32 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
             .map_err(|e| AudioStreamError::StreamPlayError(e.to_string()))?;
     }
     Ok(OutputStream {
-        stream,
+        stream: Some(stream),
         sample_rate,
         playing,
         failed,
     })
+}
+
+/// What an output calls for each buffer: the transport gate around the
+/// score renderer. Device and offline outputs both use it.
+fn output_callback(
+    player: &AudioPlayer,
+    playing: Arc<Mutex<bool>>,
+    sample_rate: u32,
+    channels: usize,
+    warmup_samples: usize,
+) -> impl FnMut(&mut [f32]) + Send + 'static {
+    let render = output_renderer(
+        player.sequencer.clone(),
+        player.player_params.clone(),
+        player.synthesizers.clone(),
+        player.score.track_count().is_some(),
+        player.beat_sender.clone(),
+        sample_rate,
+        channels,
+    );
+    transport_output(render, playing, warmup_samples)
 }
 
 fn transport_output(
@@ -628,16 +783,7 @@ mod tests {
     // Drive the same frame clock and play/pause gate as the output device.
     // This needs no hardware.
     fn test_renderer(player: &AudioPlayer, playing: Arc<Mutex<bool>>) -> impl FnMut(usize) {
-        let render = output_renderer(
-            player.sequencer.clone(),
-            player.player_params.clone(),
-            player.synthesizers.clone(),
-            player.score.track_count().is_some(),
-            player.beat_sender.clone(),
-            RATE,
-            1,
-        );
-        let mut callback = transport_output(render, playing, 0);
+        let mut callback = output_callback(player, playing, RATE, 1, 0);
         move |mut frames| {
             let mut buffer = [0.; 512];
             while frames > 0 {
@@ -895,6 +1041,436 @@ mod tests {
         *playing.lock().unwrap() = true;
         output(&mut buf);
         assert_eq!(buf, [3., 4., 5., 6.]);
+    }
+
+    type Output = Box<dyn FnMut(&mut [f32]) + Send>;
+
+    fn default_font() -> Arc<SoundFont> {
+        let mut sf2 = TIMIDITY_SOUND_FONT;
+        Arc::new(SoundFont::new(&mut sf2).unwrap())
+    }
+
+    const STEREO: usize = 2;
+
+    /// A player at `speed` percent with an offline stereo output.
+    fn offline_player(score: PreparedScore, speed: u32) -> (AudioPlayer, Output) {
+        let mut p = player(score, speed);
+        let output = p.attach_offline_output(RATE, STEREO);
+        (p, output)
+    }
+
+    /// Drive `output` for `frames` stereo frames in 480-frame buffers and
+    /// return what it wrote.
+    fn render_frames(output: &mut Output, frames: usize) -> Vec<f32> {
+        let mut samples = vec![f32::NAN; frames * STEREO];
+        for buffer in samples.chunks_mut(480 * STEREO) {
+            output(buffer);
+        }
+        samples
+    }
+
+    fn render_seconds(output: &mut Output, seconds: f32) -> Vec<f32> {
+        render_frames(output, (seconds * RATE as f32) as usize)
+    }
+
+    fn render_past(p: &AudioPlayer, output: &mut Output, tick: u32) -> Vec<f32> {
+        let mut samples = Vec::new();
+        while p.get_current_tick() <= tick {
+            samples.extend(render_frames(output, 480));
+        }
+        samples
+    }
+
+    fn peak(samples: &[f32]) -> f32 {
+        samples
+            .iter()
+            .fold(0., |peak, sample| peak.max(sample.abs()))
+    }
+
+    /// The final half second of `samples`, a stereo render.
+    fn last_half_second(samples: &[f32]) -> &[f32] {
+        &samples[samples.len() - RATE as usize / 2 * STEREO..]
+    }
+
+    /// Short notes every 480 ticks from 960 to `end` on each of `tracks`
+    /// TabIt tracks, one channel per track.
+    fn note_grid(tracks: usize, end: u32) -> Vec<MidiEvent> {
+        let mut events = Vec::new();
+        for track in 0..tracks {
+            events.push(MidiEvent::new_midi_message(
+                1,
+                track,
+                track as i32,
+                0xC0,
+                0,
+                0,
+            ));
+            for tick in (960..=end).step_by(480) {
+                let key = 48 + track as i32 * 12;
+                events.push(MidiEvent::new_note_on(tick, track, key, 95, track as i32));
+                events.push(MidiEvent::new_note_off(
+                    tick + 240,
+                    track,
+                    key,
+                    track as i32,
+                ));
+            }
+        }
+        events.sort_by_key(|event| event.tick);
+        events
+    }
+
+    #[test]
+    fn replacing_the_score_keeps_transport_and_mixer_state() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(2, 9_600), 2, 160),
+            70,
+        );
+        p.set_track_muted(1, true);
+        p.toggle_solo_mode(0);
+        p.play().unwrap();
+        render_past(&p, &mut output, 2_000);
+
+        let tick = p.get_current_tick();
+        let mut edited = note_grid(2, 9_600);
+        edited.push(MidiEvent::new_note_on(6_000, 0, 70, 95, 0));
+        edited.push(MidiEvent::new_note_off(6_100, 0, 70, 0));
+        edited.sort_by_key(|event| event.tick);
+        let edited = PreparedScore::from_tbt_events(edited, 2, 160);
+        p.replace_score(edited.clone()).unwrap();
+
+        assert!(p.is_playing());
+        assert_eq!(p.get_current_tick(), tick);
+        assert_eq!(p.adjusted_tempo(), 112);
+        assert!(p.is_track_muted(1));
+        assert_eq!(p.solo_track_id(), Some(0));
+        assert_eq!(p.event_trace(), edited.events());
+        // The output keeps playing the edited score.
+        render_frames(&mut output, 480);
+        assert!(p.get_current_tick() > tick);
+    }
+
+    #[test]
+    fn a_held_note_is_released_when_the_score_is_replaced() {
+        // A church organ sustains for as long as the key is held.
+        let organ = MidiEvent::new_midi_message(1, 0, 0, 0xC0, 19, 0);
+        let note_on = MidiEvent::new_note_on(960, 0, 60, 100, 0);
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                organ.clone(),
+                note_on.clone(),
+                MidiEvent::new_note_off(200_000, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score, 100);
+        p.play().unwrap();
+        let held = render_past(&p, &mut output, 2_000);
+        assert!(peak(&held[held.len() - 960..]) > 1e-2, "the note sounds");
+
+        let edited = PreparedScore::from_tbt_events(vec![organ, note_on], 1, 160);
+        p.replace_score(edited).unwrap();
+        let after = render_seconds(&mut output, 5.);
+        assert!(peak(last_half_second(&after)) < 1e-4);
+    }
+
+    #[test]
+    fn replacing_with_a_shorter_score_clamps_the_position() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 60_000), 1, 160),
+            100,
+        );
+        p.play().unwrap();
+        render_frames(&mut output, 4_800);
+        p.seek_to_tick(50_000);
+        let mut shorter = note_grid(1, 9_120);
+        shorter.push(MidiEvent::new_midi_message(9_600, 0, 0, 0xB0, 7, 100));
+        let shorter = PreparedScore::from_tbt_events(shorter, 1, 160);
+        assert_eq!(shorter.end_tick(), 9_600);
+        p.replace_score(shorter).unwrap();
+        assert_eq!(p.get_current_tick(), 9_600);
+        assert!(p.is_playing());
+        render_frames(&mut output, 4_800);
+        p.pause();
+        assert!(!p.is_playing());
+        p.stop();
+        assert_eq!(p.get_current_tick(), 0);
+        assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn replacing_changes_the_track_count() {
+        let programs = |tracks: usize| {
+            (0..tracks)
+                .map(|track| MidiEvent::new_midi_message(1, track, track as i32, 0xC0, 0, 0))
+                .collect::<Vec<_>>()
+        };
+        let (mut p, mut output) =
+            offline_player(PreparedScore::from_tbt_events(programs(2), 2, 160), 100);
+        p.play().unwrap();
+        let before = render_past(&p, &mut output, 1_000);
+        assert_eq!(peak(&before), 0.);
+
+        let mut edited = programs(3);
+        edited.push(MidiEvent::new_note_on(3_000, 2, 60, 100, 2));
+        edited.push(MidiEvent::new_note_off(8_000, 2, 60, 2));
+        p.replace_score(PreparedScore::from_tbt_events(edited, 3, 160))
+            .unwrap();
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 3);
+        let after = render_seconds(&mut output, 2.);
+        assert!(peak(&after) > 1e-2, "track 2 plays its note");
+    }
+
+    #[test]
+    fn replacing_installs_the_new_tempo_and_channel_state_at_the_cursor() {
+        let font = default_font();
+        let original = PreparedScore::from_tbt_events(channel_state_events(0), 1, 160);
+        let (mut p, mut output) = offline_player(original, 100);
+        p.play().unwrap();
+        // rustysynth renders in 64-frame blocks. End on a block boundary so
+        // the probe starts its notes where a fresh synth does.
+        let mut frames = render_past(&p, &mut output, 6_000).len() / STEREO;
+        #[allow(clippy::manual_is_multiple_of)] // Rust 1.75 compatibility
+        if frames % 64 != 0 {
+            frames += render_frames(&mut output, 480).len() / STEREO;
+        }
+
+        let mut edited = channel_state_events(0);
+        edited.push(MidiEvent::new_tempo_change(5_500, 200));
+        edited.push(MidiEvent::new_midi_message(5_500, 0, 0, 0xC0, 73, 0));
+        edited.push(MidiEvent::new_midi_message(5_500, 0, 0, 0xB0, 7, 60));
+        edited.push(MidiEvent::new_midi_message(5_500, 0, 9, 0xB0, 10, 127));
+        let edited = PreparedScore::from_tbt_events(edited, 1, 160);
+        let tick = p.get_current_tick();
+        p.replace_score(edited.clone()).unwrap();
+        assert_eq!(p.tempo(), 200);
+
+        // The chorus LFO advances with every rendered block; silence leaves
+        // nothing else behind.
+        let mut fresh = AudioPlayer::make_synthesizer(font, RATE);
+        let (mut left, mut right) = (vec![0.; frames], vec![0.; frames]);
+        fresh.render(&mut left, &mut right);
+        replay_channel_state(
+            std::slice::from_mut(&mut fresh),
+            edited.state_before(tick),
+            false,
+        );
+        let mut synths = p.synthesizers.lock().unwrap();
+        let (replaced, fresh) = (probe(&mut synths[0]), probe(&mut fresh));
+        let mismatch = replaced.iter().zip(&fresh).position(|(a, b)| a != b);
+        assert_eq!(mismatch, None);
+    }
+
+    #[test]
+    fn replacing_across_score_kinds_is_refused() {
+        let gp_events = vec![
+            MidiEvent::new_note_on(960, 0, 60, 100, 0),
+            MidiEvent::new_note_off(1_920, 0, 60, 0),
+        ];
+        let tabit = PreparedScore::from_tbt_events(note_grid(1, 1_920), 1, 120);
+        let gp = PreparedScore::new(gp_events.clone(), None, 120, None);
+
+        let mut p = player(gp.clone(), 100);
+        let err = p.replace_score(tabit.clone()).unwrap_err();
+        assert!(err.contains("score kind changed"), "{err}");
+        assert_eq!(p.event_trace(), gp_events);
+
+        let mut p = player(tabit.clone(), 100);
+        assert!(p.replace_score(gp).is_err());
+        assert_eq!(p.event_trace(), tabit.events());
+    }
+
+    #[test]
+    fn replacing_the_score_in_every_transport_state() {
+        let score = || PreparedScore::from_tbt_events(note_grid(2, 9_600), 2, 160);
+        // Never played: nothing to restore, first play builds from the new score.
+        let (mut p, mut output) = offline_player(score(), 100);
+        p.seek_to_tick(3_000);
+        p.replace_score(score()).unwrap();
+        assert_eq!(p.get_current_tick(), 3_000);
+        assert!(p.synthesizers.lock().unwrap().is_empty());
+        p.play().unwrap();
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 2);
+        render_frames(&mut output, 480);
+        // Paused.
+        p.pause();
+        let tick = p.get_current_tick();
+        p.replace_score(score()).unwrap();
+        assert!(!p.is_playing());
+        assert_eq!(p.get_current_tick(), tick);
+        // Stopped.
+        p.stop();
+        p.replace_score(score()).unwrap();
+        assert_eq!(p.get_current_tick(), 0);
+        assert!(!p.is_playing());
+        // After the output failed.
+        p.play().unwrap();
+        render_frames(&mut output, 480);
+        p.mark_output_failed();
+        p.replace_score(score()).unwrap();
+        assert!(p.output_failed());
+        assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn play_reports_an_unavailable_output_and_stays_stopped() {
+        let mut p = player(tempo_score(), 100);
+        p.set_output_unavailable();
+        assert!(p.play().unwrap_err().contains("audio device not found"));
+        assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn a_lost_output_is_reported_until_one_is_opened_again() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        // An offline output is already open.
+        p.prepare_output().unwrap();
+        assert!(!p.output_failed());
+        p.play().unwrap();
+        assert!(p.is_playing());
+        render_frames(&mut output, 4_800);
+
+        p.mark_output_failed();
+        assert!(p.output_failed());
+        assert!(!p.is_playing());
+        p.pause();
+        assert!(p.output_failed());
+
+        let mut output = p.attach_offline_output(RATE, STEREO);
+        assert!(!p.output_failed());
+        p.play().unwrap();
+        assert!(p.is_playing());
+        assert!(peak(&render_seconds(&mut output, 0.5)) > 1e-2);
+    }
+
+    #[test]
+    fn pause_never_opens_an_output() {
+        let mut p = player(tempo_score(), 100);
+        p.pause();
+        assert!(!p.is_playing());
+        assert!(!p.output_failed());
+        assert!(p.stream.is_none());
+    }
+
+    #[test]
+    fn starting_after_a_seek_restores_the_channel_state_at_the_cursor() {
+        const CURSOR: u32 = 6_000;
+        let font = default_font();
+        let mut tabit_events = channel_state_events(1);
+        tabit_events.insert(0, MidiEvent::new_midi_message(1, 0, 0, 0xC0, 10, 0));
+        let scores = [
+            PreparedScore::new(channel_state_events(0), None, 120, None),
+            PreparedScore::from_tbt_events(tabit_events, 2, 120),
+        ];
+        for score in scores {
+            let track_isolated = score.track_count().is_some();
+            let (mut p, _output) = offline_player(score.clone(), 100);
+            p.seek_to_tick(CURSOR);
+            p.play().unwrap();
+
+            let mut synths = p.synthesizers.lock().unwrap();
+            assert_eq!(synths.len(), score.track_count().unwrap_or(1));
+            for (index, started) in synths.iter_mut().enumerate() {
+                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE);
+                let state = score.state_before(CURSOR);
+                let own = state
+                    .iter()
+                    .filter(|event| synth_index(event, track_isolated) == index)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                replay_channel_state(std::slice::from_mut(&mut fresh), &own, false);
+                let (started, fresh) = (probe(started), probe(&mut fresh));
+                assert!(fresh.iter().any(|&sample| sample != 0.));
+                let mismatch = started.iter().zip(&fresh).position(|(a, b)| a != b);
+                assert_eq!(
+                    mismatch, None,
+                    "synth {index}, track isolated: {track_isolated}"
+                );
+            }
+        }
+    }
+
+    /// Tempo 160, 245 from tick 16,320, a note every 240 ticks to 17,280.
+    fn loop_score() -> PreparedScore {
+        let mut events = vec![MidiEvent::new_tempo_change(16_320, 245)];
+        for tick in (0..=17_280).step_by(240) {
+            events.push(MidiEvent::new_note_on(tick, 0, 60, 95, 0));
+            events.push(MidiEvent::new_note_off(tick + 120, 0, 60, 0));
+        }
+        events.sort_by_key(|event| event.tick);
+        PreparedScore::from_tbt_events(events, 1, 160)
+    }
+
+    #[test]
+    fn a_seek_driven_loop_keeps_tempo_and_releases_voices() {
+        const A: u32 = 15_840;
+        const B: u32 = 17_280;
+        for speed in [50, 100, 150] {
+            let (mut p, mut output) = offline_player(loop_score(), speed);
+            p.seek_to_tick(A);
+            p.play().unwrap();
+            let mut wraps = 0;
+            for _ in 0..(60 * RATE / 480) {
+                render_frames(&mut output, 480);
+                let tick = p.get_current_tick();
+                let expected = if tick > 16_320 { 245 } else { 160 };
+                assert_eq!(p.tempo(), expected, "{speed}% at tick {tick}");
+                if tick >= B {
+                    p.seek_to_tick(A);
+                    assert_eq!(p.tempo(), 160, "{speed}% after a wrap");
+                    wraps += 1;
+                }
+            }
+            assert!(wraps > 10, "{speed}%: {wraps} wraps");
+
+            // Render the voices themselves: the player's own gate is closed.
+            p.pause();
+            let mut tail = output_callback(&p, Arc::new(Mutex::new(true)), RATE, 1, 0);
+            let mut samples = vec![f32::NAN; 5 * RATE as usize];
+            for buffer in samples.chunks_mut(480) {
+                tail(buffer);
+            }
+            assert!(
+                peak(&samples[samples.len() - RATE as usize / 2..]) < 1e-4,
+                "{speed}%"
+            );
+        }
+    }
+
+    /// Seek restore cost on a dense Guitar Pro score. Run with
+    /// `cargo test --release measure_seek_restore -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, run on demand in release"]
+    fn measure_seek_restore_on_a_dense_score() {
+        use crate::parser::song_parser_tests::parse_gp_file;
+        let song = parse_gp_file("test-files/Meshuggah - Bleed.gp5").unwrap();
+        let score = PreparedScore::from_song(Arc::new(song));
+        let end = score.end_tick();
+        println!(
+            "events: {}, state_before(u32::MAX): {}, end tick: {end}",
+            score.events().len(),
+            score.state_before(u32::MAX).len()
+        );
+        let mut p = player(score, 100);
+        p.initialize_voices_if_needed(RATE);
+        let mut times = (0..20)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                p.seek_to_tick(end);
+                start.elapsed()
+            })
+            .collect::<Vec<_>>();
+        times.sort();
+        println!(
+            "seek to the last tick: median {:?}, min {:?}, max {:?}",
+            (times[9] + times[10]) / 2,
+            times[0],
+            times[19]
+        );
     }
 
     #[test]

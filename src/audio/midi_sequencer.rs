@@ -40,6 +40,23 @@ impl MidiSequencer {
             .partition_point(|event| event.tick < tick);
     }
 
+    /// Swap in `sorted_events` at the current position and return the
+    /// events replaced. Events before the position count as delivered and
+    /// the rest are due; a position beyond the last event moves back to it,
+    /// with nothing left to deliver.
+    pub fn replace_events(&mut self, sorted_events: Vec<MidiEvent>) -> Vec<MidiEvent> {
+        assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
+        let tick = self.current_tick;
+        self.next_event = sorted_events.partition_point(|event| event.tick < tick);
+        let end = sorted_events.last().map_or(0, |event| event.tick);
+        if tick > end {
+            self.current_tick = end;
+            self.last_tick = end;
+            self.tick_fraction = 0;
+        }
+        std::mem::replace(&mut self.sorted_events, sorted_events)
+    }
+
     #[allow(clippy::missing_const_for_fn)]
     pub fn reset_ticks(&mut self) {
         self.current_tick = 0;
@@ -165,6 +182,32 @@ mod tests {
         assert_eq!(sequencer.get_next_events().unwrap(), &events[4..]);
         assert!(sequencer.get_next_events().is_none());
     }
+
+    #[test]
+    fn replacing_events_keeps_the_position_and_fires_only_what_is_due() {
+        let original = vec![
+            MidiEvent::new_note_on(0, 0, 45, 95, 0),
+            MidiEvent::new_note_off(480, 0, 45, 0),
+        ];
+        let edited = vec![
+            MidiEvent::new_note_on(0, 0, 47, 95, 0),
+            MidiEvent::new_note_on(160, 0, 48, 95, 0),
+            MidiEvent::new_note_off(480, 0, 48, 0),
+        ];
+        let mut sequencer = MidiSequencer::new(original.clone());
+        sequencer.get_next_events();
+        sequencer.advance_tick(160);
+        assert_eq!(sequencer.replace_events(edited.clone()), original);
+        assert_eq!(sequencer.get_tick(), 160);
+        assert_eq!(sequencer.get_next_events().unwrap(), &edited[1..2]);
+
+        // Beyond the end of a shorter score: clamped, nothing fires again.
+        sequencer.advance_tick(1_000);
+        sequencer.replace_events(edited);
+        assert_eq!(sequencer.get_tick(), 480);
+        assert!(sequencer.get_next_events().is_none());
+    }
+
     #[test]
     fn test_sequence_demo_song() {
         const FILE_PATH: &str = "test-files/Demo v5.gp5";
