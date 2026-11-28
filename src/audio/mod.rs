@@ -6,6 +6,7 @@ pub mod midi_event;
 pub mod midi_player;
 pub mod midi_player_params;
 pub mod midi_sequencer;
+pub mod prepared_score;
 pub mod tbt_playback;
 
 /// First tick of a song

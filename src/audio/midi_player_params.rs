@@ -27,6 +27,11 @@ impl MidiPlayerParams {
         self.solo_track_id = solo_track_id;
     }
 
+    /// The score tempo, before the speed percentage.
+    pub const fn tempo(&self) -> u32 {
+        self.tempo
+    }
+
     pub fn adjusted_tempo(&self) -> u32 {
         (self.tempo as f32 * self.tempo_percentage as f32 / 100.0) as u32
     }

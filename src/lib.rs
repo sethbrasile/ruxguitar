@@ -57,6 +57,7 @@ pub use audio::{
     midi_event::{MidiEvent, MidiEventType},
     midi_player_params::MidiPlayerParams,
     midi_sequencer::MidiSequencer,
+    prepared_score::PreparedScore,
     FIRST_TICK,
 };
 pub use error::RuxError;

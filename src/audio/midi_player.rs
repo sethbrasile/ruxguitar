@@ -1,8 +1,8 @@
-use crate::audio::midi_builder::MidiBuilder;
 use crate::audio::midi_event::MidiEvent;
 use crate::audio::midi_event::MidiEventType;
 use crate::audio::midi_player_params::MidiPlayerParams;
 use crate::audio::midi_sequencer::MidiSequencer;
+use crate::audio::prepared_score::PreparedScore;
 use crate::parser::song_parser::Song;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::DefaultStreamConfigError;
@@ -18,13 +18,12 @@ const TIMIDITY_SOUND_FONT: &[u8] = include_bytes!("../../resources/TimGM6mb.sf2"
 
 pub struct AudioPlayer {
     is_playing: bool,
-    song: Option<Arc<Song>>,              // Present for GP measure navigation
-    stream: Option<OutputStream>,         // Audio output stream (not Send/Sync)
+    score: PreparedScore,         // Events, tempo and channel-state indexes
+    stream: Option<OutputStream>, // Audio output stream (not Send/Sync)
     sequencer: Arc<Mutex<MidiSequencer>>, // Need a handle to reset sequencer
     player_params: Arc<Mutex<MidiPlayerParams>>, // Use to communicate play changes to sequencer
     synthesizers: Arc<Mutex<Vec<Synthesizer>>>, // One synth per track for TBT
     keep_ready: bool,
-    tbt_track_count: Option<usize>,
     sound_font: Arc<SoundFont>,    // Sound font for synthesizer
     beat_sender: Arc<Sender<u32>>, // Notify beat changes
 }
@@ -37,15 +36,11 @@ impl AudioPlayer {
         sound_font_file: Option<PathBuf>,
         beat_sender: Arc<Sender<u32>>,
     ) -> Self {
-        let events = MidiBuilder::new().build_for_song(&song);
-        Self::new_with_events(
-            Some(song),
-            song_tempo,
+        Self::from_prepared(
+            PreparedScore::from_song_with_tempo(song, song_tempo),
             tempo_percentage,
             sound_font_file,
             beat_sender,
-            events,
-            None,
         )
     }
 
@@ -60,14 +55,11 @@ impl AudioPlayer {
         track_count: usize,
     ) -> Self {
         assert!(track_count > 0);
-        Self::new_with_events(
-            Some(song),
-            song_tempo,
+        Self::from_prepared(
+            PreparedScore::new(events, Some(track_count), song_tempo, Some(song)),
             tempo_percentage,
             sound_font_file,
             beat_sender,
-            events,
-            Some(track_count),
         )
     }
 
@@ -81,32 +73,27 @@ impl AudioPlayer {
         track_count: usize,
     ) -> Self {
         assert!(track_count > 0);
-        Self::new_with_events(
-            None,
-            song_tempo,
+        Self::from_prepared(
+            PreparedScore::from_tbt_events(events, track_count, song_tempo),
             tempo_percentage,
             sound_font_file,
             beat_sender,
-            events,
-            Some(track_count),
         )
     }
 
-    fn new_with_events(
-        song: Option<Arc<Song>>,
-        song_tempo: u32,
+    /// Initialize the player for a score prepared without an audio device.
+    pub fn from_prepared(
+        score: PreparedScore,
         tempo_percentage: u32,
         sound_font_file: Option<PathBuf>,
         beat_sender: Arc<Sender<u32>>,
-        events: Vec<MidiEvent>,
-        tbt_track_count: Option<usize>,
     ) -> Self {
         // default to no solo track
         let solo_track_id = None;
 
         // player params
         let player_params = Arc::new(Mutex::new(MidiPlayerParams::new(
-            song_tempo,
+            score.first_tempo(),
             tempo_percentage,
             solo_track_id,
         )));
@@ -121,19 +108,18 @@ impl AudioPlayer {
         };
         let sound_font = Arc::new(sound_font);
 
-        let midi_sequencer = MidiSequencer::new(events);
+        let midi_sequencer = MidiSequencer::new(score.events().to_vec());
 
         let synthesizers = Arc::new(Mutex::new(Vec::new()));
         let sequencer = Arc::new(Mutex::new(midi_sequencer));
         Self {
             is_playing: false,
-            song,
+            score,
             stream: None,
             keep_ready: false,
             sequencer,
             player_params,
             synthesizers,
-            tbt_track_count,
             sound_font,
             beat_sender,
         }
@@ -174,6 +160,16 @@ impl AudioPlayer {
         }
     }
 
+    /// The score tempo in effect, before the speed percentage.
+    pub fn tempo(&self) -> u32 {
+        self.player_params.lock().unwrap().tempo()
+    }
+
+    /// The tempo in effect after the speed percentage.
+    pub fn adjusted_tempo(&self) -> u32 {
+        self.player_params.lock().unwrap().adjusted_tempo()
+    }
+
     pub fn set_tempo_percentage(&self, new_tempo_percentage: u32) {
         let mut params_guard = self.player_params.lock().unwrap();
         params_guard.set_tempo_percentage(new_tempo_percentage);
@@ -211,6 +207,10 @@ impl AudioPlayer {
         }
         self.is_playing = false;
         self.sequencer.lock().unwrap().reset_ticks();
+        self.player_params
+            .lock()
+            .unwrap()
+            .set_tempo(self.score.first_tempo());
         self.synthesizers.lock().unwrap().clear();
     }
 
@@ -247,37 +247,28 @@ impl AudioPlayer {
         if !synthesizer_guard.is_empty() {
             return;
         }
-        let track_isolated = self.tbt_track_count.is_some();
-        *synthesizer_guard = (0..self.tbt_track_count.unwrap_or(1))
+        *synthesizer_guard = (0..self.score.track_count().unwrap_or(1))
             .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
             .collect();
 
-        // A new playback run has fresh voices. Restore controller and instrument changes
-        // before a start at the cursor. The renderer handles the cursor tick itself.
-        {
-            let seq = self.sequencer.lock().unwrap();
-            for event in seq
-                .events()
-                .iter()
-                .take_while(|event| event.tick < seq.get_tick())
-            {
-                if let MidiEventType::MidiMessage(channel, command, data1, data2) = event.event {
-                    let target = if track_isolated {
-                        event.track.unwrap_or(0) as usize
-                    } else {
-                        0
-                    };
-                    if let Some(synth) = synthesizer_guard.get_mut(target) {
-                        synth.process_midi_message(channel, command, data1, data2);
-                    }
-                }
-            }
-        }
+        // A new playback run has fresh voices. Restore the tempo, controller and
+        // instrument changes before a start at the cursor. The renderer handles
+        // the cursor tick itself.
+        let tick = self.sequencer.lock().unwrap().get_tick();
+        replay_channel_state(
+            &mut synthesizer_guard,
+            self.score.state_before(tick),
+            self.score.track_count().is_some(),
+        );
+        self.player_params
+            .lock()
+            .unwrap()
+            .set_tempo(self.score.tempo_at(tick));
     }
 
     pub fn focus_measure(&self, measure_id: usize) {
         log::debug!("Focus audio player on measure:{measure_id}");
-        let Some(song) = &self.song else {
+        let Some(song) = self.score.song() else {
             return;
         };
         let measure = &song.measure_headers[measure_id];
@@ -303,21 +294,32 @@ impl AudioPlayer {
 
     /// Seek to a specific tick position.
     ///
-    /// Move the cursor and release held notes between audio callbacks.
+    /// Between audio callbacks, install the tempo in effect at `tick`, move
+    /// the cursor, release held notes and restore every channel to the state
+    /// the score gives it just before `tick`. Events at `tick` itself are
+    /// left for the renderer to fire.
     pub fn seek_to_tick(&mut self, tick: u32) {
-        // Exclude the callback while moving both the cursor and voices.
+        // Exclude the callback while changing tempo, cursor and voices. Each
+        // lock below is released before the next is taken, so this cannot
+        // invert the callback's params -> sequencer -> synthesizers order.
         let _transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
-        // Move sequencer to the requested tick
-        let mut sequencer_guard = self.sequencer.lock().unwrap();
-        sequencer_guard.set_tick(tick);
-        drop(sequencer_guard);
+        self.player_params
+            .lock()
+            .unwrap()
+            .set_tempo(self.score.tempo_at(tick));
+        self.sequencer.lock().unwrap().set_tick(tick);
 
-        // Stop all currently playing notes
+        // Ringing notes release naturally; none is struck again.
         let mut synthesizer_guard = self.synthesizers.lock().unwrap();
         for synthesizer in synthesizer_guard.iter_mut() {
             synthesizer.note_off_all(false);
+            soft_reset_channels(synthesizer);
         }
-        drop(synthesizer_guard);
+        replay_channel_state(
+            &mut synthesizer_guard,
+            self.score.state_before(tick),
+            self.score.track_count().is_some(),
+        );
     }
 
     /// Get the current playback tick position.
@@ -398,7 +400,7 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
         player.sequencer.clone(),
         player.player_params.clone(),
         player.synthesizers.clone(),
-        player.tbt_track_count.is_some(),
+        player.score.track_count().is_some(),
         player.beat_sender.clone(),
         sample_rate,
         channels,
@@ -523,11 +525,7 @@ fn apply_event(
     track_isolated: bool,
 ) {
     let track = event.track.map(usize::from);
-    let target = if track_isolated {
-        track.unwrap_or(0)
-    } else {
-        0
-    };
+    let target = synth_index(event, track_isolated);
     match event.event {
         MidiEventType::TempoChange(tempo) => params.set_tempo(tempo),
         MidiEventType::NoteOn(channel, key, velocity) => {
@@ -550,9 +548,273 @@ fn apply_event(
     }
 }
 
+/// The synthesizer that plays `event`: its own track's for TabIt, the only
+/// one for Guitar Pro.
+fn synth_index(event: &MidiEvent, track_isolated: bool) -> usize {
+    if track_isolated {
+        event.track.map_or(0, usize::from)
+    } else {
+        0
+    }
+}
+
+/// Send channel `messages` to the synthesizers that play them, in order.
+fn replay_channel_state(synths: &mut [Synthesizer], messages: &[MidiEvent], track_isolated: bool) {
+    for event in messages {
+        if let MidiEventType::MidiMessage(channel, command, data1, data2) = event.event {
+            if let Some(synth) = synths.get_mut(synth_index(event, track_isolated)) {
+                synth.process_midi_message(channel, command, data1, data2);
+            }
+        }
+    }
+}
+
+/// `(command, data1, data2)` messages that return every parameter
+/// `Synthesizer::process_midi_message` can set to rustysynth's
+/// `Channel::reset` values, without touching voices. `Synthesizer::reset`
+/// would also silence ringing notes and the effect tails.
+const CHANNEL_SOFT_RESET: [(i32, i32, i32); 21] = [
+    // Reset all controllers: modulation 0, expression 127 << 7, hold off,
+    // pitch bend centred, RPN unset.
+    (0xB0, 0x79, 0),
+    // Bank 0 (rustysynth adds 128 on the percussion channel), program 0.
+    (0xB0, 0x00, 0),
+    (0xC0, 0, 0),
+    // Volume 100 << 7, pan 64 << 7, reverb send 40, chorus send 0.
+    (0xB0, 0x07, 100),
+    (0xB0, 0x27, 0),
+    (0xB0, 0x0A, 64),
+    (0xB0, 0x2A, 0),
+    (0xB0, 0x5B, 40),
+    (0xB0, 0x5D, 0),
+    // RPN 0, pitch bend range: 2 semitones, 0 cents.
+    (0xB0, 0x65, 0),
+    (0xB0, 0x64, 0),
+    (0xB0, 0x06, 2),
+    (0xB0, 0x26, 0),
+    // RPN 1, fine tune: 8192 (centred), sent as 64 << 7.
+    (0xB0, 0x65, 0),
+    (0xB0, 0x64, 1),
+    (0xB0, 0x06, 64),
+    (0xB0, 0x26, 0),
+    // RPN 2, coarse tune: 0 semitones, sent as 64 (rustysynth stores data - 64).
+    (0xB0, 0x65, 0),
+    (0xB0, 0x64, 2),
+    (0xB0, 0x06, 64),
+    // Leave the RPN selector unset again.
+    (0xB0, 0x79, 0),
+];
+
+fn soft_reset_channels(synth: &mut Synthesizer) {
+    for channel in 0..Synthesizer::CHANNEL_COUNT as i32 {
+        for &(command, data1, data2) in &CHANNEL_SOFT_RESET {
+            synth.process_midi_message(channel, command, data1, data2);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::audio::prepared_score::tests::tempo_score;
+
+    const RATE: u32 = 48_000;
+
+    fn player(score: PreparedScore, tempo_percentage: u32) -> AudioPlayer {
+        let (sender, _rx) = tokio::sync::watch::channel(0);
+        AudioPlayer::from_prepared(score, tempo_percentage, None, Arc::new(sender))
+    }
+
+    // Drive the same frame clock and play/pause gate as the output device.
+    // This needs no hardware.
+    fn test_renderer(player: &AudioPlayer, playing: Arc<Mutex<bool>>) -> impl FnMut(usize) {
+        let render = output_renderer(
+            player.sequencer.clone(),
+            player.player_params.clone(),
+            player.synthesizers.clone(),
+            player.score.track_count().is_some(),
+            player.beat_sender.clone(),
+            RATE,
+            1,
+        );
+        let mut callback = transport_output(render, playing, 0);
+        move |mut frames| {
+            let mut buffer = [0.; 512];
+            while frames > 0 {
+                let n = frames.min(buffer.len());
+                callback(&mut buffer[..n]);
+                frames -= n;
+            }
+        }
+    }
+
+    #[test]
+    fn seek_installs_the_tempo_in_effect_and_stop_restores_the_first() {
+        let mut p = player(tempo_score(), 100);
+        p.seek_to_tick(16_560);
+        assert_eq!(p.tempo(), 245);
+        assert_eq!(p.adjusted_tempo(), 245);
+        p.set_tempo_percentage(50);
+        assert_eq!(p.adjusted_tempo(), 122);
+        p.seek_to_tick(16_000);
+        assert_eq!(p.tempo(), 160);
+        p.seek_to_tick(17_500);
+        p.stop();
+        assert_eq!(p.tempo(), 160);
+    }
+
+    #[test]
+    fn a_seek_onto_a_change_tick_fires_that_change_once() {
+        let mut p = player(tempo_score(), 100);
+        p.seek_to_tick(16_320);
+        assert_eq!(p.tempo(), 160);
+        p.initialize_voices_if_needed(RATE);
+        let mut render = test_renderer(&p, Arc::new(Mutex::new(true)));
+        render(1);
+        assert_eq!(p.tempo(), 245);
+
+        let mut seq = MidiSequencer::new(tempo_score().events().to_vec());
+        seq.set_tick(16_320);
+        let tempo_changes = |events: &[MidiEvent]| {
+            events
+                .iter()
+                .filter(|event| event.is_tempo_change())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first = tempo_changes(seq.get_next_events().unwrap());
+        assert_eq!(first, [MidiEvent::new_tempo_change(16_320, 245)]);
+        assert_eq!(tempo_changes(seq.get_next_events().unwrap()), []);
+    }
+
+    /// Program and controller state at 1, changed at 5,000, on a melodic
+    /// channel and the percussion channel, routed to `track`.
+    fn channel_state_events(track: usize) -> Vec<MidiEvent> {
+        let at = |tick, channel, command, data1, data2| {
+            MidiEvent::new_midi_message(tick, track, channel, command, data1, data2)
+        };
+        vec![
+            at(1, 0, 0xC0, 30, 0),
+            at(1, 0, 0xB0, 7, 100),
+            at(1, 0, 0xB0, 10, 64),
+            at(5_000, 0, 0xC0, 48, 0),
+            at(5_000, 0, 0xB0, 7, 20),
+            at(5_000, 0, 0xB0, 10, 0),
+            at(5_000, 0, 0xE0, 0, 127),  // pitch bend up
+            at(5_000, 0, 0xB0, 1, 127),  // modulation
+            at(5_000, 0, 0xB0, 91, 0),   // reverb
+            at(5_000, 0, 0xB0, 93, 127), // chorus
+            at(5_000, 0, 0xB0, 101, 0),  // RPN 0: bend range 12 semitones
+            at(5_000, 0, 0xB0, 100, 0),
+            at(5_000, 0, 0xB0, 6, 12),
+            at(5_000, 0, 0xB0, 38, 50),
+            // Every other parameter a message can set, so each soft reset
+            // entry is observable by the probe below.
+            at(5_000, 0, 0xB0, 0, 128), // bank 128 turns channel 0 into drums
+            at(5_000, 0, 0xB0, 39, 5),
+            at(5_000, 0, 0xB0, 42, 9),
+            at(5_000, 0, 0xB0, 33, 9),
+            at(5_000, 0, 0xB0, 11, 30), // expression
+            at(5_000, 0, 0xB0, 43, 3),
+            at(5_000, 0, 0xB0, 64, 127), // hold
+            at(5_000, 0, 0xB0, 101, 0),  // RPN 1: fine tune
+            at(5_000, 0, 0xB0, 100, 1),
+            at(5_000, 0, 0xB0, 6, 80),
+            at(5_000, 0, 0xB0, 38, 7),
+            at(5_000, 0, 0xB0, 101, 0), // RPN 2: coarse tune +6, left selected
+            at(5_000, 0, 0xB0, 100, 2),
+            at(5_000, 0, 0xB0, 6, 70),
+            at(5_000, 9, 0xC0, 25, 0), // TR 808 kit
+            at(5_000, 9, 0xB0, 7, 20),
+            at(5_000, 9, 0xB0, 10, 0),
+        ]
+    }
+
+    /// Bend channel 0, play a note on each probed channel, release it halfway, and return
+    /// one second of output.
+    fn probe(synth: &mut Synthesizer) -> Vec<f32> {
+        let mut left = vec![0.; RATE as usize];
+        let mut right = vec![0.; RATE as usize];
+        let half = RATE as usize / 2;
+        // A bend makes the bend range audible, and a data entry with no RPN
+        // selected must change nothing.
+        synth.process_midi_message(0, 0xE0, 0, 96);
+        synth.process_midi_message(0, 0xB0, 0x06, 100);
+        synth.note_on(0, 60, 100);
+        synth.note_on(9, 38, 100);
+        synth.render(&mut left[..half], &mut right[..half]);
+        synth.note_off(0, 60);
+        synth.note_off(9, 38);
+        synth.render(&mut left[half..], &mut right[half..]);
+        left.into_iter().chain(right).collect()
+    }
+
+    #[test]
+    fn channel_state_after_a_backward_seek_equals_a_fresh_synth() {
+        let mut sf2 = TIMIDITY_SOUND_FONT;
+        let font = Arc::new(SoundFont::new(&mut sf2).unwrap());
+        let mut tabit_events = channel_state_events(1);
+        tabit_events.insert(0, MidiEvent::new_midi_message(1, 0, 0, 0xC0, 10, 0));
+        let scores = [
+            // Guitar Pro: one synth receives everything.
+            PreparedScore::new(channel_state_events(0), None, 120, None),
+            // TabIt: each track's messages go to its own synth.
+            PreparedScore::from_tbt_events(tabit_events, 2, 120),
+        ];
+        for score in scores {
+            let track_isolated = score.track_count().is_some();
+            let target = |event: &MidiEvent| {
+                if track_isolated {
+                    usize::from(event.track.unwrap())
+                } else {
+                    0
+                }
+            };
+            let mut p = player(score.clone(), 100);
+            p.initialize_voices_if_needed(RATE);
+            {
+                let mut synths = p.synthesizers.lock().unwrap();
+                for event in score.events() {
+                    if let MidiEventType::MidiMessage(channel, command, data1, data2) = event.event
+                    {
+                        synths[target(event)].process_midi_message(channel, command, data1, data2);
+                    }
+                }
+            }
+            p.seek_to_tick(1_900);
+
+            let mut dirty = p.synthesizers.lock().unwrap();
+            for (index, dirty) in dirty.iter_mut().enumerate() {
+                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE);
+                for event in score.state_before(1_900) {
+                    if let MidiEventType::MidiMessage(channel, command, data1, data2) = event.event
+                    {
+                        if target(event) == index {
+                            fresh.process_midi_message(channel, command, data1, data2);
+                        }
+                    }
+                }
+                let (dirty, fresh) = (probe(dirty), probe(&mut fresh));
+                assert!(fresh.iter().any(|&sample| sample != 0.));
+                let mismatch = dirty.iter().zip(&fresh).position(|(a, b)| a != b);
+                assert_eq!(
+                    mismatch, None,
+                    "synth {index}, track isolated: {track_isolated}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_voices_start_with_the_state_and_tempo_at_the_cursor() {
+        let mut p = player(tempo_score(), 100);
+        p.seek_to_tick(16_560);
+        // A stale tempo from earlier playback must not survive new voices.
+        p.player_params.lock().unwrap().set_tempo(99);
+        p.initialize_voices_if_needed(RATE);
+        assert_eq!(p.tempo(), 245);
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn event_only_player_keeps_trace_and_transport() {
