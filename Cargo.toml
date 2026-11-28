@@ -17,6 +17,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "ruxguitar"
 path = "src/main.rs"
+required-features = ["app"]
+
+[features]
+default = ["app", "playback"]
+playback = ["dep:cpal", "dep:rustysynth", "dep:tokio"]
+app = ["playback", "dep:iced", "dep:iced_aw", "dep:rfd", "dep:clap", "dep:home", "dep:env_logger"]
 
 [lints.clippy]
 cast_lossless = "warn"
@@ -55,22 +61,25 @@ iced = { version = "0.13.0", features = [
     "canvas",
     "tokio",
     "debug",
-] }
-iced_aw = { version = "0.10.0", default-features = false, features = ["wrap"] }
-tokio = { version = "1.49.0", features = ["fs", "sync"] }
-rfd = "0.15.4"
+], optional = true }
+iced_aw = { version = "0.10.0", default-features = false, features = ["wrap"], optional = true }
+tokio = { version = "1.49.0", features = ["fs", "sync"], optional = true }
+rfd = { version = "0.15.4", optional = true }
 log = "0.4.28"
-env_logger = "0.11.8"
-rustysynth = "1.3.6"
-cpal = "0.16.0"
+env_logger = { version = "0.11.8", optional = true }
+rustysynth = { version = "1.3.6", optional = true }
+cpal = { version = "0.16.0", optional = true }
 thiserror = "2.0.17"
-clap = { version = "4.5.49", features = ["derive", "cargo"] }
+clap = { version = "4.5.49", features = ["derive", "cargo"], optional = true }
 # Can't upgrade `home` as it bumps the MSRV to 1.81 which breaks the Win7 & 8 builds :s
-home = "=0.5.9" # not necessary starting from Rust 1.85
+home = { version = "=0.5.9", optional = true } # not necessary starting from Rust 1.85
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.145"
 flate2 = "1.0"
 crc32fast = "1.4"
+
+[dev-dependencies]
+env_logger = "0.11.8"
 
 # Workaround for objc2-foundation panic on macOS Tahoe (26) beta
 # See: https://github.com/iced-rs/iced/issues/3057

@@ -4,9 +4,11 @@
 //! from external projects.
 
 use ruxguitar::{
-    is_tbt_file, parse_gp_data, parse_tbt_data, tbt_to_song, AudioEngine, AudioState, MidiBuilder,
-    MidiEventType, RuxError, Song, TbtSong, FIRST_TICK, QUARTER_TIME,
+    is_tbt_file, parse_gp_data, parse_tbt_data, tbt_to_song, MidiBuilder, MidiEventType, RuxError,
+    Song, TbtSong, FIRST_TICK, QUARTER_TIME,
 };
+#[cfg(feature = "playback")]
+use ruxguitar::{AudioEngine, AudioState};
 use std::io::Read;
 use std::sync::Arc;
 
@@ -178,6 +180,7 @@ fn test_tbt_midi_generation() {
 // =============================================================================
 
 /// Test that AudioEngine and AudioState types are accessible.
+#[cfg(feature = "playback")]
 #[test]
 fn test_audio_engine_types_accessible() {
     // This test verifies that the audio engine public API types compile.

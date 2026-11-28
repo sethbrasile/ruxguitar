@@ -20,7 +20,11 @@
 //!
 //! # Example - Thread-Safe Audio Engine (for Tauri, etc.)
 //!
+//! Requires the `playback` feature.
+//!
 //! ```no_run
+//! # #[cfg(feature = "playback")]
+//! # fn main() {
 //! use ruxguitar::{parse_gp_data, AudioEngine};
 //! use std::sync::Arc;
 //!
@@ -32,6 +36,9 @@
 //! // ... later
 //! engine.pause().unwrap();
 //! engine.stop().unwrap();
+//! # }
+//! # #[cfg(not(feature = "playback"))]
+//! # fn main() {}
 //! ```
 
 pub mod audio;
@@ -40,11 +47,14 @@ pub mod parser;
 
 // Re-export main types for convenience
 pub use audio::tbt_playback::{TbtAttack, TbtPlayback, TbtPlaybackTrack};
+#[cfg(feature = "playback")]
 pub use audio::{
     audio_engine::{AudioEngine, AudioState},
+    midi_player::AudioPlayer,
+};
+pub use audio::{
     midi_builder::MidiBuilder,
     midi_event::{MidiEvent, MidiEventType},
-    midi_player::AudioPlayer,
     midi_player_params::MidiPlayerParams,
     midi_sequencer::MidiSequencer,
     FIRST_TICK,

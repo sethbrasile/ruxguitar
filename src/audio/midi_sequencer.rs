@@ -70,6 +70,7 @@ impl MidiSequencer {
 
     /// Called after draining due events. Include the fractional tick carried
     /// by advance_frames so callback boundaries never round an event early.
+    #[cfg(feature = "playback")]
     pub(super) fn frames_until_next_event(&self, tempo: u32, sample_rate: u32) -> usize {
         let Some(event) = self.sorted_events.get(self.next_event) else {
             return usize::MAX;

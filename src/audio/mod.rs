@@ -1,6 +1,8 @@
+#[cfg(feature = "playback")]
 pub mod audio_engine;
 pub mod midi_builder;
 pub mod midi_event;
+#[cfg(feature = "playback")]
 pub mod midi_player;
 pub mod midi_player_params;
 pub mod midi_sequencer;
