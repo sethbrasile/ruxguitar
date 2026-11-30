@@ -102,6 +102,16 @@ impl PreparedScore {
             .map_or(self.first_tempo, |&(_, bpm)| bpm)
     }
 
+    /// The tempo the score gives from `tick` on: the last tempo change at or
+    /// before it, else the first tempo. Unlike [`PreparedScore::tempo_at`]
+    /// a change exactly at `tick` counts, which is what a display wants.
+    pub fn tempo_from(&self, tick: u32) -> u32 {
+        let through = self.tempo_changes.partition_point(|&(at, _)| at <= tick);
+        self.tempo_changes[..through]
+            .last()
+            .map_or(self.first_tempo, |&(_, bpm)| bpm)
+    }
+
     /// The channel messages strictly before `tick`, in score order. Replaying
     /// them into reset synthesizers gives the channel state at `tick`.
     pub fn state_before(&self, tick: u32) -> &[MidiEvent] {
@@ -142,6 +152,17 @@ pub(crate) mod tests {
         assert_eq!(s.tempo_at(16_321), 245);
         assert_eq!(s.tempo_at(16_560), 245);
         assert_eq!(s.tempo_at(17_041), 172);
+    }
+
+    #[test]
+    fn tempo_from_counts_a_change_at_the_target() {
+        let s = tempo_score();
+        assert_eq!(s.tempo_from(0), 160);
+        assert_eq!(s.tempo_from(16_319), 160);
+        assert_eq!(s.tempo_from(16_320), 245);
+        assert_eq!(s.tempo_from(17_039), 245);
+        assert_eq!(s.tempo_from(17_040), 172);
+        assert_eq!(s.tempo_from(u32::MAX), 172);
     }
 
     #[test]

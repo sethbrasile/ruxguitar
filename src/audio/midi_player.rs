@@ -92,12 +92,32 @@ impl AudioPlayer {
     }
 
     /// Initialize the player for a score prepared without an audio device.
+    ///
+    /// # Panics
+    ///
+    /// When `sound_font_file` cannot be opened or is not a sound font. Use
+    /// [`AudioPlayer::try_from_prepared`] to get the reason as an error.
     pub fn from_prepared(
         score: PreparedScore,
         tempo_percentage: u32,
         sound_font_file: Option<PathBuf>,
         beat_sender: Arc<Sender<u32>>,
     ) -> Self {
+        Self::try_from_prepared(score, tempo_percentage, sound_font_file, beat_sender)
+            .unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Initialize the player for a score prepared without an audio device.
+    /// Returns the reason when `sound_font_file` cannot be opened or is not
+    /// a sound font. `None` uses the embedded font.
+    pub fn try_from_prepared(
+        score: PreparedScore,
+        tempo_percentage: u32,
+        sound_font_file: Option<PathBuf>,
+        beat_sender: Arc<Sender<u32>>,
+    ) -> Result<Self, String> {
+        let sound_font = Arc::new(load_sound_font(sound_font_file)?);
+
         // default to no solo track
         let solo_track_id = None;
 
@@ -108,21 +128,11 @@ impl AudioPlayer {
             solo_track_id,
         )));
 
-        // sound font setup
-        let sound_font = if let Some(sound_font_file) = sound_font_file {
-            let mut sf2 = File::open(sound_font_file).unwrap();
-            SoundFont::new(&mut sf2).unwrap()
-        } else {
-            let mut sf2 = TIMIDITY_SOUND_FONT;
-            SoundFont::new(&mut sf2).unwrap()
-        };
-        let sound_font = Arc::new(sound_font);
-
         let midi_sequencer = MidiSequencer::new(score.events().to_vec());
 
         let synthesizers = Arc::new(Mutex::new(Vec::new()));
         let sequencer = Arc::new(Mutex::new(midi_sequencer));
-        Self {
+        Ok(Self {
             is_playing: false,
             score,
             stream: None,
@@ -133,14 +143,23 @@ impl AudioPlayer {
             synthesizers,
             sound_font,
             beat_sender,
-        }
+        })
     }
 
-    fn make_synthesizer(sound_font: Arc<SoundFont>, sample_rate: u32) -> Synthesizer {
-        let synthesizer_settings = SynthesizerSettings::new(sample_rate as i32);
-        let synthesizer_settings = Arc::new(synthesizer_settings);
-        assert_eq!(synthesizer_settings.sample_rate, sample_rate as i32);
-        Synthesizer::new(&sound_font, &synthesizer_settings).unwrap()
+    /// A voice for an output at `sample_rate`. rustysynth renders only
+    /// between 16 and 192 kHz.
+    fn make_synthesizer(
+        sound_font: Arc<SoundFont>,
+        sample_rate: u32,
+    ) -> Result<Synthesizer, AudioStreamError> {
+        if !(16_000..=192_000).contains(&sample_rate) {
+            return Err(AudioStreamError::UnsupportedSampleRate(sample_rate));
+        }
+        // In range, so the cast is exact.
+        #[allow(clippy::cast_possible_wrap)]
+        let settings = SynthesizerSettings::new(sample_rate as i32);
+        Synthesizer::new(&sound_font, &settings)
+            .map_err(|err| AudioStreamError::SynthesizerError(err.to_string()))
     }
 
     pub fn is_playing(&self) -> bool {
@@ -177,6 +196,15 @@ impl AudioPlayer {
     /// The score tempo in effect, before the speed percentage.
     pub fn tempo(&self) -> u32 {
         self.player_params.lock().unwrap().tempo()
+    }
+
+    /// The score tempo from the cursor on, before the speed percentage. It
+    /// equals [`AudioPlayer::tempo`] except on a tempo-change tick the
+    /// renderer has not reached yet, where it already gives the new tempo.
+    /// Use it to show the tempo at the playhead.
+    pub fn tempo_at_cursor(&self) -> u32 {
+        let tick = self.sequencer.lock().unwrap().get_tick();
+        self.score.tempo_from(tick)
     }
 
     /// The tempo in effect after the speed percentage.
@@ -289,7 +317,8 @@ impl AudioPlayer {
 
         // The gate is closed here, so the callback renders silence and
         // touches no other lock while the voices are set up.
-        self.initialize_voices_if_needed(output.sample_rate);
+        self.initialize_voices_if_needed(output.sample_rate)
+            .map_err(|err| err.to_string())?;
         if !self.keep_ready {
             if let Some(stream) = &output.stream {
                 stream
@@ -327,11 +356,15 @@ impl AudioPlayer {
 
     /// Build the voices for a new playback run, if there are none, with
     /// the tempo and channel state at the cursor. Call only while the
-    /// transport gate is closed: the cursor must not move in between.
-    fn initialize_voices_if_needed(&self, sample_rate: u32) {
+    /// transport gate is closed: the cursor must not move in between. On an
+    /// error nothing has changed.
+    fn initialize_voices_if_needed(&self, sample_rate: u32) -> Result<(), AudioStreamError> {
         if !self.synthesizers.lock().unwrap().is_empty() {
-            return;
+            return Ok(());
         }
+        let mut synthesizers = (0..self.score.track_count().unwrap_or(1))
+            .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
+            .collect::<Result<Vec<_>, _>>()?;
         // Take each lock on its own, never nested (see `AudioPlayer`). The
         // renderer fires the events at the cursor tick itself.
         let tick = self.sequencer.lock().unwrap().get_tick();
@@ -339,15 +372,13 @@ impl AudioPlayer {
             .lock()
             .unwrap()
             .set_tempo(self.score.tempo_at(tick));
-        let mut synthesizers: Vec<_> = (0..self.score.track_count().unwrap_or(1))
-            .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
-            .collect();
         replay_channel_state(
             &mut synthesizers,
             self.score.state_before(tick),
             self.score.track_count().is_some(),
         );
         *self.synthesizers.lock().unwrap() = synthesizers;
+        Ok(())
     }
 
     pub fn focus_measure(&self, measure_id: usize) {
@@ -413,10 +444,12 @@ impl AudioPlayer {
                 .map(|s| u32::try_from(s.get_sample_rate()).unwrap());
             (synthesizers.len(), rate)
         };
+        // The rate came from a voice that exists, so it is one rustysynth takes.
         let added: Vec<_> = match sample_rate {
             Some(rate) => (current_count..voice_count)
                 .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), rate))
-                .collect(),
+                .collect::<Result<_, _>>()
+                .map_err(|err| err.to_string())?,
             None => Vec::new(),
         };
 
@@ -503,6 +536,23 @@ enum AudioStreamError {
     StreamBuildError(String),
     #[error("failed to start stream playback: {0}")]
     StreamPlayError(String),
+    #[error("sample rate {0} Hz is outside the 16000–192000 Hz range")]
+    UnsupportedSampleRate(u32),
+    #[error("failed to create the synthesizer: {0}")]
+    SynthesizerError(String),
+}
+
+/// The sound font at `path`, or the embedded one.
+fn load_sound_font(path: Option<PathBuf>) -> Result<SoundFont, String> {
+    let Some(path) = path else {
+        let mut sf2 = TIMIDITY_SOUND_FONT;
+        return SoundFont::new(&mut sf2)
+            .map_err(|err| format!("failed to read the embedded sound font: {err}"));
+    };
+    let mut sf2 = File::open(&path)
+        .map_err(|err| format!("failed to open sound font {}: {err}", path.display()))?;
+    SoundFont::new(&mut sf2)
+        .map_err(|err| format!("failed to read sound font {}: {err}", path.display()))
 }
 
 struct OutputStream {
@@ -817,11 +867,25 @@ mod tests {
     }
 
     #[test]
+    fn the_tempo_at_the_cursor_counts_a_change_on_the_cursor_tick() {
+        let mut p = player(tempo_score(), 100);
+        assert_eq!(p.tempo_at_cursor(), 160);
+        p.seek_to_tick(16_320);
+        assert_eq!((p.tempo(), p.tempo_at_cursor()), (160, 245));
+        p.seek_to_tick(16_319);
+        assert_eq!((p.tempo(), p.tempo_at_cursor()), (160, 160));
+        p.seek_to_tick(17_500);
+        assert_eq!((p.tempo(), p.tempo_at_cursor()), (172, 172));
+        p.stop();
+        assert_eq!(p.tempo_at_cursor(), 160);
+    }
+
+    #[test]
     fn a_seek_onto_a_change_tick_fires_that_change_once() {
         let mut p = player(tempo_score(), 100);
         p.seek_to_tick(16_320);
         assert_eq!(p.tempo(), 160);
-        p.initialize_voices_if_needed(RATE);
+        p.initialize_voices_if_needed(RATE).unwrap();
         let mut render = test_renderer(&p, Arc::new(Mutex::new(true)));
         render(1);
         assert_eq!(p.tempo(), 245);
@@ -924,7 +988,7 @@ mod tests {
                 }
             };
             let mut p = player(score.clone(), 100);
-            p.initialize_voices_if_needed(RATE);
+            p.initialize_voices_if_needed(RATE).unwrap();
             {
                 let mut synths = p.synthesizers.lock().unwrap();
                 for event in score.events() {
@@ -938,7 +1002,7 @@ mod tests {
 
             let mut dirty = p.synthesizers.lock().unwrap();
             for (index, dirty) in dirty.iter_mut().enumerate() {
-                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE);
+                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE).unwrap();
                 for event in score.state_before(1_900) {
                     if let MidiEventType::MidiMessage(channel, command, data1, data2) = event.event
                     {
@@ -964,7 +1028,7 @@ mod tests {
         p.seek_to_tick(16_560);
         // A stale tempo from earlier playback must not survive new voices.
         p.player_params.lock().unwrap().set_tempo(99);
-        p.initialize_voices_if_needed(RATE);
+        p.initialize_voices_if_needed(RATE).unwrap();
         assert_eq!(p.tempo(), 245);
         assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
     }
@@ -1255,7 +1319,7 @@ mod tests {
 
         // The chorus LFO advances with every rendered block; silence leaves
         // nothing else behind.
-        let mut fresh = AudioPlayer::make_synthesizer(font, RATE);
+        let mut fresh = AudioPlayer::make_synthesizer(font, RATE).unwrap();
         let (mut left, mut right) = (vec![0.; frames], vec![0.; frames]);
         fresh.render(&mut left, &mut right);
         replay_channel_state(
@@ -1395,6 +1459,55 @@ mod tests {
     }
 
     #[test]
+    fn play_refuses_an_output_rate_the_synthesizer_cannot_use() {
+        for rate in [8_000, 384_000] {
+            let mut p = player(
+                PreparedScore::from_tbt_events(note_grid(2, 9_600), 2, 160),
+                100,
+            );
+            let _output = p.attach_offline_output(rate, STEREO);
+            let err = p.play().unwrap_err();
+            assert!(
+                err.contains(&format!(
+                    "sample rate {rate} Hz is outside the 16000–192000 Hz range"
+                )),
+                "{err}"
+            );
+            assert!(!p.is_playing());
+            assert!(p.synthesizers.lock().unwrap().is_empty());
+
+            // The same player plays once an output it can use is attached.
+            let mut output = p.attach_offline_output(RATE, STEREO);
+            p.play().unwrap();
+            assert!(peak(&render_seconds(&mut output, 0.5)) > 1e-2);
+        }
+    }
+
+    #[test]
+    fn try_from_prepared_reports_a_sound_font_it_cannot_use() {
+        let (sender, _rx) = tokio::sync::watch::channel(0);
+        let sender = Arc::new(sender);
+        let dir = std::env::temp_dir().join(format!("ruxguitar-sf2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing.sf2");
+        let garbage = dir.join("garbage.sf2");
+        std::fs::write(&garbage, b"not a sound font").unwrap();
+        for path in [missing, garbage] {
+            let result = AudioPlayer::try_from_prepared(
+                tempo_score(),
+                100,
+                Some(path.clone()),
+                sender.clone(),
+            );
+            let err = result.err().expect("a bad sound font is an error");
+            assert!(err.contains(&path.display().to_string()), "{err}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        // The embedded font still loads.
+        assert!(AudioPlayer::try_from_prepared(tempo_score(), 100, None, sender).is_ok());
+    }
+
+    #[test]
     fn pause_never_opens_an_output() {
         let mut p = player(tempo_score(), 100);
         p.pause();
@@ -1422,7 +1535,7 @@ mod tests {
             let mut synths = p.synthesizers.lock().unwrap();
             assert_eq!(synths.len(), score.track_count().unwrap_or(1));
             for (index, started) in synths.iter_mut().enumerate() {
-                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE);
+                let mut fresh = AudioPlayer::make_synthesizer(font.clone(), RATE).unwrap();
                 let state = score.state_before(CURSOR);
                 let own = state
                     .iter()
@@ -1535,7 +1648,7 @@ mod tests {
             score.state_before(u32::MAX).len()
         );
         let mut p = player(score, 100);
-        p.initialize_voices_if_needed(RATE);
+        p.initialize_voices_if_needed(RATE).unwrap();
         let mut times = (0..20)
             .map(|_| {
                 let start = std::time::Instant::now();
@@ -1571,7 +1684,7 @@ mod tests {
             let frames = frame_at(800);
             let mut left = vec![0.; frames];
             let mut right = vec![0.; frames];
-            let mut reference = AudioPlayer::make_synthesizer(font.clone(), RATE);
+            let mut reference = AudioPlayer::make_synthesizer(font.clone(), RATE).unwrap();
             for (i, &(tick, key)) in notes.iter().enumerate() {
                 let end = notes.get(i + 1).map_or(720, |&(next, _)| next);
                 let range = frame_at(tick)..frame_at(end);
@@ -1590,7 +1703,8 @@ mod tests {
                     Arc::new(Mutex::new(vec![AudioPlayer::make_synthesizer(
                         font.clone(),
                         RATE,
-                    )])),
+                    )
+                    .unwrap()])),
                     true,
                     Arc::new(sender),
                     RATE,
