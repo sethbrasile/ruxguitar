@@ -497,9 +497,12 @@ impl MusicParser {
             i = inner;
             let string = guitar_string.0 as i8;
             note.string = string;
-            note.effect.heavy_accentuated_note = (flags & 0x02) == 0x02;
+            // Before GP5, 0x02 marks a dotted note, already represented by the beat duration.
+            note.effect.heavy_accentuated_note =
+                self.song.version >= GpVersion::GP5 && (flags & 0x02) != 0;
             note.effect.ghost_note = (flags & 0x04) == 0x04;
-            note.effect.accentuated_note = (flags & 0x40) == 0x40;
+            note.effect.accentuated_note =
+                self.song.version >= GpVersion::GP4 && (flags & 0x40) != 0;
 
             // note type
             if (flags & 0x20) != 0 {
@@ -561,6 +564,39 @@ impl MusicParser {
             }
 
             Ok((i, ()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_note_accents_by_gp_version() {
+        const FLAGS: u8 = 0x02 | 0x04 | 0x40;
+        let old_note = &[FLAGS][..];
+        let gp5_note = &[FLAGS, 0][..]; // GP5 adds the swap-accidentals byte.
+        for (version, bytes, accent, heavy_accent) in [
+            (GpVersion::GP3, old_note, false, false),
+            (GpVersion::GP4, old_note, true, false),
+            (GpVersion::GP4_06, old_note, true, false),
+            (GpVersion::GP5, gp5_note, true, true),
+            (GpVersion::GP5_10, gp5_note, true, true),
+        ] {
+            let parser = MusicParser::new(Song {
+                version,
+                ..Song::default()
+            });
+            let mut note = Note::new(NoteEffect::default());
+            let (remaining, ()) = parser.parse_note(&mut note, &(1, 64), 0)(bytes).unwrap();
+            assert!(remaining.is_empty(), "{version:?}");
+            assert!(note.effect.ghost_note, "{version:?}");
+            assert_eq!(note.effect.accentuated_note, accent, "{version:?}");
+            assert_eq!(
+                note.effect.heavy_accentuated_note, heavy_accent,
+                "{version:?}"
+            );
         }
     }
 }
