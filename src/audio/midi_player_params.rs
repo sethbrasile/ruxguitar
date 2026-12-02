@@ -1,10 +1,10 @@
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Hold values changed during playback of a MIDI events.
 pub struct MidiPlayerParams {
     tempo: u32,
     tempo_percentage: u32,
-    solo_track_id: Option<usize>,
+    soloed_tracks: BTreeSet<usize>,
     muted_tracks: HashSet<usize>,
 }
 
@@ -13,18 +13,27 @@ impl MidiPlayerParams {
         Self {
             tempo,
             tempo_percentage,
-            solo_track_id,
+            soloed_tracks: solo_track_id.into_iter().collect(),
             muted_tracks: HashSet::new(),
         }
     }
 
-    pub const fn solo_track_id(&self) -> Option<usize> {
-        self.solo_track_id
+    /// First selected track for the standalone player's exclusive Solo control.
+    pub fn solo_track_id(&self) -> Option<usize> {
+        self.soloed_tracks.first().copied()
     }
 
-    #[allow(clippy::missing_const_for_fn)]
     pub fn set_solo_track_id(&mut self, solo_track_id: Option<usize>) {
-        self.solo_track_id = solo_track_id;
+        self.soloed_tracks.clear();
+        self.soloed_tracks.extend(solo_track_id);
+    }
+
+    pub fn set_track_soloed(&mut self, track_id: usize, enabled: bool) {
+        if enabled {
+            self.soloed_tracks.insert(track_id);
+        } else {
+            self.soloed_tracks.remove(&track_id);
+        }
     }
 
     /// The score tempo, before the speed percentage.
@@ -63,13 +72,14 @@ impl MidiPlayerParams {
     /// Check if a track should be audible based on solo and mute state.
     ///
     /// Solo takes precedence over mute:
-    /// - If a track is soloed, only that track is audible
+    /// - If any tracks are soloed, all and only the soloed tracks are audible
     /// - Otherwise, muted tracks are inaudible
     pub fn is_track_audible(&self, track_id: usize) -> bool {
-        if let Some(solo_id) = self.solo_track_id {
-            return track_id == solo_id;
+        if self.soloed_tracks.is_empty() {
+            !self.muted_tracks.contains(&track_id)
+        } else {
+            self.soloed_tracks.contains(&track_id)
         }
-        !self.muted_tracks.contains(&track_id)
     }
 
     /// Clear all muted tracks.

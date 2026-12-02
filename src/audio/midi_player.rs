@@ -182,6 +182,14 @@ impl AudioPlayer {
         self.player_params.lock().unwrap().solo_track_id()
     }
 
+    /// Change one track's Solo switch while retaining the other selections.
+    pub fn set_track_soloed(&self, track_id: usize, enabled: bool) {
+        self.player_params
+            .lock()
+            .unwrap()
+            .set_track_soloed(track_id, enabled);
+    }
+
     pub fn toggle_solo_mode(&self, new_track_id: usize) {
         let mut params_guard = self.player_params.lock().unwrap();
         if params_guard.solo_track_id() == Some(new_track_id) {
@@ -1200,6 +1208,31 @@ mod tests {
         }
         events.sort_by_key(|event| event.tick);
         events
+    }
+
+    #[test]
+    fn additive_solos_render_the_selected_tracks_even_when_muted() {
+        let score = PreparedScore::from_tbt_events(note_grid(3, 9_600), 3, 160);
+        let mix = |mutes: &[usize], solos: &[(usize, bool)]| {
+            let (mut player, mut output) = offline_player(score.clone(), 100);
+            for &track in mutes {
+                player.set_track_muted(track, true);
+            }
+            for &(track, enabled) in solos {
+                player.set_track_soloed(track, enabled);
+            }
+            player.seek_to_tick(960);
+            player.play().unwrap();
+            render_frames(&mut output, 4_800)
+        };
+        // Compare actual PCM to ordinary mute-only mixes of the same score.
+        let pair = mix(&[2], &[]);
+        let first = mix(&[1, 2], &[]);
+        let second = mix(&[0, 2], &[]);
+        assert!(pair != first && pair != second && pair != mix(&[], &[]));
+        assert!(mix(&[1], &[(0, true), (1, true)]) == pair);
+        assert!(mix(&[1], &[(0, true), (1, true), (0, false)]) == second);
+        assert!(mix(&[1], &[(0, true), (1, true), (0, false), (1, false)]) == mix(&[1], &[]));
     }
 
     #[test]
