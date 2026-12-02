@@ -598,11 +598,10 @@ impl MidiBuilder {
     ) {
         let note_on = MidiEvent::new_note_on(start, track_id, key, velocity, channel);
         self.add_event(note_on);
-        if duration > 0 {
-            let tick = start + duration;
-            let note_off = MidiEvent::new_note_off(tick, track_id, key, channel);
-            self.add_event(note_off);
-        }
+        // An on-beat grace can consume the whole duration of the main note.
+        let tick = start.saturating_add(duration.max(1));
+        let note_off = MidiEvent::new_note_off(tick, track_id, key, channel);
+        self.add_event(note_off);
     }
 
     fn add_tempo_change(&mut self, tick: u32, tempo: u32) {
@@ -804,7 +803,7 @@ fn apply_static_duration(tempo: u32, duration: u32, maximum: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::audio::midi_event::MidiEventType;
-    use crate::parser::song_parser::Song;
+    use crate::parser::song_parser::{Duration, GraceEffect, NoteEffect, Song, Voice};
     use crate::parser::song_parser_tests::parse_gp_file;
     use crate::parser::tbt_parser::{parse_tbt_data, tbt_to_song};
     use crate::RuxError;
@@ -821,6 +820,80 @@ mod tests {
             parse_tbt_data(&file_data).and_then(|tbt| tbt_to_song(&tbt))
         } else {
             crate::parser::song_parser::parse_gp_data(&file_data)
+        }
+    }
+
+    #[test]
+    fn on_beat_grace_preserves_the_main_note_release() {
+        use MidiEventType::{NoteOff, NoteOn};
+
+        // A 16th has 120 ticks left after the grace; a 32nd has none.
+        for (beat_value, release_tick) in [(16, 1200), (32, 1081)] {
+            let mut note = Note::new(NoteEffect {
+                grace: Some(GraceEffect {
+                    is_on_beat: true,
+                    duration: 2, // 120 ticks
+                    fret: 1,
+                    velocity: 95,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            note.kind = NoteType::Normal;
+            note.value = 3;
+            let beat = Beat {
+                start: 960,
+                duration: Duration {
+                    value: beat_value,
+                    ..Default::default()
+                },
+                notes: vec![note],
+                ..Default::default()
+            };
+            let measure = Measure {
+                voices: vec![Voice {
+                    beats: vec![beat],
+                    measure_index: 0,
+                }],
+                ..Default::default()
+            };
+            let song = Song {
+                midi_channels: vec![MidiChannel {
+                    channel_id: 0,
+                    effect_channel_id: 1,
+                    instrument: 0,
+                    volume: 100,
+                    balance: 64,
+                    chorus: 0,
+                    reverb: 0,
+                    phaser: 0,
+                    tremolo: 0,
+                    bank: 0,
+                }],
+                measure_headers: vec![MeasureHeader::default()],
+                tracks: vec![Track {
+                    strings: vec![(1, 64)],
+                    measures: vec![measure],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let events = MidiBuilder::new().build_for_song(&Arc::new(song));
+            let notes: Vec<_> = events
+                .into_iter()
+                .filter(|e| matches!(e.event, NoteOn(..) | NoteOff(..)))
+                .map(|e| (e.tick, e.event))
+                .collect();
+            assert_eq!(
+                notes,
+                [
+                    (960, NoteOn(0, 65, 95)),
+                    (1080, NoteOff(0, 65)),
+                    (1080, NoteOn(0, 67, 95)),
+                    (release_tick, NoteOff(0, 67)),
+                ],
+                "beat value {beat_value}"
+            );
         }
     }
 
