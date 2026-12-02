@@ -309,8 +309,18 @@ impl AudioPlayer {
     /// Returns the reason when no output could be opened or started; the
     /// player is then not playing. Does nothing when already playing.
     pub fn play(&mut self) -> Result<(), String> {
+        if let Some(start) = self.prepare_play()? {
+            start();
+        }
+        Ok(())
+    }
+
+    /// Open the device and prepare voices while the output renders silence.
+    /// Invoke the returned operation to open the render gate, or drop it to
+    /// leave playback stopped. An already playing score needs no operation.
+    pub fn prepare_play(&mut self) -> Result<Option<impl FnOnce() + '_>, String> {
         if self.is_playing() {
-            return Ok(());
+            return Ok(None);
         }
         self.open_output().map_err(|err| err.to_string())?;
         let output = self.stream.as_ref().unwrap();
@@ -326,9 +336,10 @@ impl AudioPlayer {
                     .map_err(|e| AudioStreamError::StreamPlayError(e.to_string()).to_string())?;
             }
         }
-        *output.playing.lock().unwrap() = true;
-        self.is_playing = true;
-        Ok(())
+        Ok(Some(|| {
+            *output.playing.lock().unwrap() = true;
+            self.is_playing = true;
+        }))
     }
 
     /// Hold the score at the cursor. Never opens or reopens an output.
@@ -1417,6 +1428,23 @@ mod tests {
         p.replace_score(score()).unwrap();
         assert!(p.output_failed());
         assert!(!p.is_playing());
+    }
+
+    #[test]
+    fn prepared_play_renders_only_after_start() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        {
+            let _pending = p.prepare_play().unwrap().unwrap();
+            assert!(render_frames(&mut output, 4_800).iter().all(|&s| s == 0.0));
+        }
+        assert!(!p.is_playing());
+        assert_eq!(p.get_current_tick(), 0);
+        p.prepare_play().unwrap().unwrap()();
+        assert!(peak(&render_seconds(&mut output, 0.5)) > 1e-2);
+        assert!(p.prepare_play().unwrap().is_none());
     }
 
     #[test]
