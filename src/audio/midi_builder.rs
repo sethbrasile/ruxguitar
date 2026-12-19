@@ -325,10 +325,18 @@ impl MidiBuilder {
                     tick += trill_length;
                     counter += 1;
                 }
-                assert!(
-                    counter > 0,
-                    "No trill notes published! trill_length: {trill_length}, tick: {tick}, trill_tick_limit: {trill_tick_limit}"
-                );
+                if counter == 0 {
+                    // No room for a trill note (e.g. an on-beat grace used up the
+                    // duration): publish the main note once, as for a plain note.
+                    self.add_note(
+                        track_id,
+                        initial_key,
+                        *note_start,
+                        *duration,
+                        velocity,
+                        channel_id,
+                    );
+                }
 
                 // all notes published - the caller does not need to publish the note
                 return None;
@@ -349,10 +357,18 @@ impl MidiBuilder {
                 tick += tp_length;
                 counter += 1;
             }
-            assert!(
-                counter > 0,
-                "No tremolo notes published! tp_length: {tp_length}, tick: {tick}, tp_tick_limit: {tp_tick_limit}"
-            );
+            if counter == 0 {
+                // No room for a tremolo note (e.g. an on-beat grace used up the
+                // duration): publish the main note once, as for a plain note.
+                self.add_note(
+                    track_id,
+                    initial_key,
+                    *note_start,
+                    *duration,
+                    velocity,
+                    channel_id,
+                );
+            }
             // all notes published - the caller does not need to publish the note
             return None;
         }
@@ -803,7 +819,9 @@ fn apply_static_duration(tempo: u32, duration: u32, maximum: u32) -> u32 {
 mod tests {
     use super::*;
     use crate::audio::midi_event::MidiEventType;
-    use crate::parser::song_parser::{Duration, GraceEffect, NoteEffect, Song, Voice};
+    use crate::parser::song_parser::{
+        Duration, GraceEffect, NoteEffect, Song, TremoloPickingEffect, TrillEffect, Voice,
+    };
     use crate::parser::song_parser_tests::parse_gp_file;
     use crate::parser::tbt_parser::{parse_tbt_data, tbt_to_song};
     use crate::RuxError;
@@ -895,6 +913,138 @@ mod tests {
                 "beat value {beat_value}"
             );
         }
+    }
+
+    /// One-track, one-measure song on a single string tuned to 64.
+    fn grace_test_song(beats: Vec<Beat>) -> Song {
+        Song {
+            midi_channels: vec![MidiChannel {
+                channel_id: 0,
+                effect_channel_id: 1,
+                instrument: 0,
+                volume: 100,
+                balance: 64,
+                chorus: 0,
+                reverb: 0,
+                phaser: 0,
+                tremolo: 0,
+                bank: 0,
+            }],
+            measure_headers: vec![MeasureHeader::default()],
+            tracks: vec![Track {
+                strings: vec![(1, 64)],
+                measures: vec![Measure {
+                    voices: vec![Voice {
+                        beats,
+                        measure_index: 0,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A 32nd main note (fret 3, key 67) at tick 960 whose on-beat 32nd grace
+    /// (fret 1, key 65) uses up its whole duration.
+    fn exhausted_32nd_beat(effect: NoteEffect) -> Beat {
+        let mut note = Note::new(NoteEffect {
+            grace: Some(GraceEffect {
+                is_on_beat: true,
+                duration: 2, // 120 ticks
+                fret: 1,
+                velocity: 95,
+                ..Default::default()
+            }),
+            ..effect
+        });
+        note.kind = NoteType::Normal;
+        note.value = 3;
+        Beat {
+            start: 960,
+            duration: Duration {
+                value: 32,
+                ..Default::default()
+            },
+            notes: vec![note],
+            ..Default::default()
+        }
+    }
+
+    fn note_events(song: Song) -> Vec<(u32, MidiEventType)> {
+        use MidiEventType::{NoteOff, NoteOn};
+        MidiBuilder::new()
+            .build_for_song(&Arc::new(song))
+            .into_iter()
+            .filter(|e| matches!(e.event, NoteOn(..) | NoteOff(..)))
+            .map(|e| (e.tick, e.event))
+            .collect()
+    }
+
+    fn assert_every_note_on_released(notes: &[(u32, MidiEventType)]) {
+        use MidiEventType::{NoteOff, NoteOn};
+        for (i, (on_tick, event)) in notes.iter().enumerate() {
+            if let NoteOn(channel, key, _) = event {
+                assert!(
+                    notes[i + 1..].iter().any(|(off_tick, e)| {
+                        *off_tick > *on_tick && *e == NoteOff(*channel, *key)
+                    }),
+                    "note-on {key} at {on_tick} has no later note-off: {notes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn exhausted_tremolo_picked_note_does_not_panic() {
+        use MidiEventType::{NoteOff, NoteOn};
+        let beat = exhausted_32nd_beat(NoteEffect {
+            tremolo_picking: Some(TremoloPickingEffect {
+                duration: Duration {
+                    value: 32,
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        });
+        let notes = note_events(grace_test_song(vec![beat]));
+        assert_every_note_on_released(&notes);
+        assert_eq!(
+            notes,
+            [
+                (960, NoteOn(0, 65, 95)),
+                (1080, NoteOff(0, 65)),
+                (1080, NoteOn(0, 67, 95)),
+                (1081, NoteOff(0, 67)),
+            ]
+        );
+    }
+
+    #[test]
+    fn exhausted_trill_note_does_not_panic() {
+        use MidiEventType::{NoteOff, NoteOn};
+        let beat = exhausted_32nd_beat(NoteEffect {
+            trill: Some(TrillEffect {
+                fret: 5,
+                duration: Duration {
+                    value: 32,
+                    ..Default::default()
+                },
+            }),
+            ..Default::default()
+        });
+        let notes = note_events(grace_test_song(vec![beat]));
+        assert_every_note_on_released(&notes);
+        assert_eq!(
+            notes,
+            [
+                (960, NoteOn(0, 65, 95)),
+                (1080, NoteOff(0, 65)),
+                (1080, NoteOn(0, 67, 95)),
+                (1081, NoteOff(0, 67)),
+            ]
+        );
     }
 
     #[test]
