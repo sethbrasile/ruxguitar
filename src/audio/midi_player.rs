@@ -935,6 +935,12 @@ mod tests {
         let mut render = test_renderer(&p, Arc::new(Mutex::new(true)));
         render(1);
         assert_eq!(p.tempo(), 245);
+        // The cursor is still on the change tick. Fired a second time, the
+        // change would overwrite this tempo.
+        p.player_params.lock().unwrap().set_tempo(99);
+        render(1);
+        assert_eq!(p.get_current_tick(), 16_320);
+        assert_eq!(p.tempo(), 99);
 
         let mut seq = MidiSequencer::new(tempo_score().events().to_vec());
         seq.set_tick(16_320);
@@ -1070,13 +1076,32 @@ mod tests {
 
     #[test]
     fn fresh_voices_start_with_the_state_and_tempo_at_the_cursor() {
-        let mut p = player(tempo_score(), 100);
-        p.seek_to_tick(16_560);
+        const CURSOR: u32 = 6_000;
+        let mut events = channel_state_events(0);
+        events.push(MidiEvent::new_tempo_change(3_000, 245));
+        events.sort_by_key(|event| event.tick);
+        let score = PreparedScore::new(events, None, 160, None);
+        let mut p = player(score.clone(), 100);
+        p.seek_to_tick(CURSOR);
         // A stale tempo from earlier playback must not survive new voices.
         p.player_params.lock().unwrap().set_tempo(99);
         p.initialize_voices_if_needed(RATE).unwrap();
         assert_eq!(p.tempo(), 245);
         assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
+
+        // The voice sounds as a fresh one given the channel state before the
+        // cursor, which differs from a voice with none.
+        let font = default_font();
+        let mut expected = AudioPlayer::make_synthesizer(font.clone(), RATE).unwrap();
+        replay_channel_state(
+            std::slice::from_mut(&mut expected),
+            score.state_before(CURSOR),
+            false,
+        );
+        let expected = probe(&mut expected);
+        let bare = probe(&mut AudioPlayer::make_synthesizer(font, RATE).unwrap());
+        assert!(expected != bare);
+        assert!(probe(&mut p.synthesizers.lock().unwrap()[0]) == expected);
     }
 
     #[test]
@@ -1590,6 +1615,14 @@ mod tests {
         assert!(!p.is_playing());
         p.pause();
         assert!(p.output_failed());
+        // Nothing but opening an output clears the report.
+        p.seek_to_tick(2_000);
+        assert!(p.output_failed());
+        p.replace_score(PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160))
+            .unwrap();
+        assert!(p.output_failed());
+        p.stop();
+        assert!(p.output_failed());
         // A player with an offline output never falls back to a device.
         let err = p.play().unwrap_err();
         assert!(err.contains("audio device not found"), "{err}");
@@ -1691,6 +1724,19 @@ mod tests {
         assert!(!p.is_playing());
         assert!(!p.output_failed());
         assert!(p.stream.is_none());
+
+        // Nor reopens a failed one: that would replace the failed output
+        // (here with none, as an offline player opens no device).
+        let (mut p, _output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        p.play().unwrap();
+        p.mark_output_failed();
+        p.pause();
+        assert!(!p.is_playing());
+        assert!(p.stream.is_some());
+        assert!(p.output_failed());
     }
 
     #[test]
