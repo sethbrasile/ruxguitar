@@ -384,18 +384,11 @@ impl AudioPlayer {
         let mut synthesizers = (0..self.score.track_count().unwrap_or(1))
             .map(|_| AudioPlayer::make_synthesizer(self.sound_font.clone(), sample_rate))
             .collect::<Result<Vec<_>, _>>()?;
-        // Take each lock on its own, never nested (see `AudioPlayer`). The
-        // renderer fires the events at the cursor tick itself.
-        let tick = self.sequencer.lock().unwrap().get_tick();
-        self.player_params
-            .lock()
-            .unwrap()
-            .set_tempo(self.score.tempo_at(tick));
-        replay_channel_state(
-            &mut synthesizers,
-            self.score.state_before(tick),
-            self.score.track_count().is_some(),
-        );
+        // An output can reopen partway through a tick already rendered.
+        let through = self.sequencer.lock().unwrap().played_through();
+        let (tempo, state) = self.score.state_through(through);
+        self.player_params.lock().unwrap().set_tempo(tempo);
+        replay_channel_state(&mut synthesizers, state, self.score.track_count().is_some());
         *self.synthesizers.lock().unwrap() = synthesizers;
         Ok(())
     }
@@ -437,15 +430,15 @@ impl AudioPlayer {
         // lock below is released before the next is taken (see `AudioPlayer`).
         let _transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
         self.sequencer.lock().unwrap().set_tick(tick);
-        self.restore_state_before(tick);
+        self.restore_cursor_state();
     }
 
     /// Swap in an edited score without rebuilding the player.
     ///
     /// The cursor stays where it is, clamped to the new score's end, and the
-    /// transport, speed, mutes and solo are kept. Events before the cursor
-    /// are not fired again. Held notes are released and every channel gets
-    /// the tempo and state the new score gives the cursor, as a seek does.
+    /// transport, speed, mutes and solo are kept. Already rendered attacks
+    /// stay silent, including those on the cursor tick. Held notes are
+    /// released and tempo and channel state follow the edited score.
     /// A change between Guitar Pro and TabIt is refused: an open output
     /// routes events by the kind it was opened for.
     pub fn replace_score(&mut self, score: PreparedScore) -> Result<(), String> {
@@ -476,13 +469,7 @@ impl AudioPlayer {
         // released before the next is taken (see `AudioPlayer`).
         let transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
         let previous = std::mem::replace(&mut self.score, score);
-        // Everything before the old cursor has been played, even where the
-        // cursor is clamped back to a shorter score's end.
-        let (played_before, replaced) = {
-            let mut sequencer = self.sequencer.lock().unwrap();
-            let tick = sequencer.get_tick();
-            (tick, sequencer.replace_events(events))
-        };
+        let replaced = self.sequencer.lock().unwrap().replace_events(events);
         {
             let mut synthesizers = self.synthesizers.lock().unwrap();
             if !synthesizers.is_empty() {
@@ -490,21 +477,19 @@ impl AudioPlayer {
                 synthesizers.extend(added);
             }
         }
-        self.restore_state_before(played_before);
+        self.restore_cursor_state();
         // Free the old score once the callback may run again.
         drop(transport);
         drop((previous, replaced));
         Ok(())
     }
 
-    /// Release held notes and install the tempo and channel state the score
-    /// gives a start at `tick`. Events at `tick` itself are the renderer's.
-    /// The caller excludes the callback.
-    fn restore_state_before(&self, tick: u32) {
-        self.player_params
-            .lock()
-            .unwrap()
-            .set_tempo(self.score.tempo_at(tick));
+    /// Release held notes and restore the state of exactly the ticks the
+    /// renderer will skip. The caller excludes the callback.
+    fn restore_cursor_state(&self) {
+        let through = self.sequencer.lock().unwrap().played_through();
+        let (tempo, state) = self.score.state_through(through);
+        self.player_params.lock().unwrap().set_tempo(tempo);
         // Ringing notes release naturally; none is struck again.
         let mut synthesizer_guard = self.synthesizers.lock().unwrap();
         for synthesizer in synthesizer_guard.iter_mut() {
@@ -513,7 +498,7 @@ impl AudioPlayer {
         }
         replay_channel_state(
             &mut synthesizer_guard,
-            self.score.state_before(tick),
+            state,
             self.score.track_count().is_some(),
         );
     }

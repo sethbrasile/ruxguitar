@@ -119,6 +119,17 @@ impl PreparedScore {
         &self.messages[..before]
     }
 
+    /// Restore the state for the played portion, including a change on
+    /// its last tick. Before tick zero only the initial tempo applies.
+    #[cfg(feature = "playback")]
+    pub(super) fn state_through(&self, played: Option<u32>) -> (u32, &[MidiEvent]) {
+        let Some(tick) = played else {
+            return (self.first_tempo, &[]);
+        };
+        let end = self.messages.partition_point(|event| event.tick <= tick);
+        (self.tempo_from(tick), &self.messages[..end])
+    }
+
     #[cfg(feature = "playback")]
     pub(crate) const fn song(&self) -> Option<&Arc<Song>> {
         self.song.as_ref()

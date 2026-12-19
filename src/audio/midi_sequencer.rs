@@ -7,6 +7,7 @@ pub struct MidiSequencer {
     tick_fraction: u64,            // fractional tick numerator at the output sample rate
     sorted_events: Vec<MidiEvent>, // sorted Midi events
     next_event: usize,             // first event not yet delivered
+    drained_tick: Option<u32>,     // most recent drain since the last seek
 }
 
 impl MidiSequencer {
@@ -22,6 +23,7 @@ impl MidiSequencer {
             tick_fraction: 0,
             sorted_events,
             next_event: 0,
+            drained_tick: None,
         }
     }
 
@@ -32,6 +34,7 @@ impl MidiSequencer {
 
     #[allow(clippy::missing_const_for_fn)]
     pub fn set_tick(&mut self, tick: u32) {
+        self.drained_tick = None;
         self.last_tick = tick;
         self.current_tick = tick;
         self.tick_fraction = 0;
@@ -40,18 +43,29 @@ impl MidiSequencer {
             .partition_point(|event| event.tick < tick);
     }
 
-    /// Swap in `sorted_events` at the current position and return the
-    /// events replaced. Events before the position count as delivered and
-    /// the rest are due; a position beyond the last event moves back to it,
-    /// with nothing left to deliver.
+    /// A callback can finish within the same integer tick as an attack.
+    /// After an explicit seek that tick is due, even if the position is
+    /// unchanged. A drain also counts on a rest or an empty score.
+    pub(super) const fn played_through(&self) -> Option<u32> {
+        match self.drained_tick {
+            Some(tick) if tick == self.current_tick => Some(tick),
+            _ => self.current_tick.checked_sub(1),
+        }
+    }
+
+    /// Swap the score without replaying an already delivered tick. Clamp
+    /// a position beyond the new end with nothing left to deliver.
     pub fn replace_events(&mut self, sorted_events: Vec<MidiEvent>) -> Vec<MidiEvent> {
         // `PreparedScore` checks the order when it is built; this runs with
         // the sequencer locked.
         debug_assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
         let tick = self.current_tick;
-        self.next_event = sorted_events.partition_point(|event| event.tick < tick);
+        self.next_event = self.played_through().map_or(0, |through| {
+            sorted_events.partition_point(|event| event.tick <= through)
+        });
         let end = sorted_events.last().map_or(0, |event| event.tick);
         if tick > end {
+            self.drained_tick = Some(end);
             self.current_tick = end;
             self.last_tick = end;
             self.tick_fraction = 0;
@@ -61,6 +75,7 @@ impl MidiSequencer {
 
     #[allow(clippy::missing_const_for_fn)]
     pub fn reset_ticks(&mut self) {
+        self.drained_tick = None;
         self.current_tick = 0;
         self.last_tick = 0;
         self.tick_fraction = 0;
@@ -76,6 +91,7 @@ impl MidiSequencer {
     }
 
     pub fn get_next_events(&mut self) -> Option<&[MidiEvent]> {
+        self.drained_tick = Some(self.current_tick);
         if self.next_event == self.sorted_events.len() {
             return None;
         }
