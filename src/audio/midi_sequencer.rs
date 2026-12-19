@@ -283,4 +283,25 @@ mod tests {
         }
         assert_eq!(pos, events.len());
     }
+
+    #[test]
+    fn replacing_events_after_the_cursor_tick_was_drained_does_not_deliver_it_again() {
+        let events = vec![
+            MidiEvent::new_note_on(160, 0, 45, 95, 0),
+            MidiEvent::new_note_off(320, 0, 45, 0),
+        ];
+        let mut sequencer = MidiSequencer::new(events.clone());
+        sequencer.set_tick(160);
+        // Before the renderer drains the tick, its events are due.
+        sequencer.replace_events(events.clone());
+        assert_eq!(sequencer.get_next_events().unwrap(), &events[..1]);
+        // Rendering less than a tick keeps the cursor on 160.
+        sequencer.advance_frames(120, 8, 48_000);
+        assert_eq!(sequencer.get_tick(), 160);
+        sequencer.replace_events(events.clone());
+        assert!(sequencer.get_next_events().unwrap().is_empty());
+        // The next tick is reached as usual.
+        sequencer.advance_tick(160);
+        assert_eq!(sequencer.get_next_events().unwrap(), &events[1..]);
+    }
 }

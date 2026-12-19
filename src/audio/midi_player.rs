@@ -945,12 +945,25 @@ mod tests {
         let mut render = test_renderer(&p);
         render(1);
         assert_eq!(p.tempo(), 245);
-
-        // Remain in this tick. A repeated event would overwrite the marker.
+        // The cursor is still on the change tick. Fired a second time, the
+        // change would overwrite this tempo.
         p.player_params.lock().unwrap().set_tempo(99);
         render(1);
         assert_eq!(p.get_current_tick(), 16_320);
         assert_eq!(p.tempo(), 99);
+
+        let mut seq = MidiSequencer::new(tempo_score().events().to_vec());
+        seq.set_tick(16_320);
+        let tempo_changes = |events: &[MidiEvent]| {
+            events
+                .iter()
+                .filter(|event| event.is_tempo_change())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let first = tempo_changes(seq.get_next_events().unwrap());
+        assert_eq!(first, [MidiEvent::new_tempo_change(16_320, 245)]);
+        assert_eq!(tempo_changes(seq.get_next_events().unwrap()), []);
     }
 
     /// Program and controller state at 1, changed at 5,000, on a melodic
@@ -1073,18 +1086,32 @@ mod tests {
 
     #[test]
     fn fresh_voices_start_with_the_state_and_tempo_at_the_cursor() {
-        let mut p = player(tempo_score(), 100);
-        p.seek_to_tick(16_560);
+        const CURSOR: u32 = 6_000;
+        let mut events = channel_state_events(0);
+        events.push(MidiEvent::new_tempo_change(3_000, 245));
+        events.sort_by_key(|event| event.tick);
+        let score = PreparedScore::new(events, None, 160, None);
+        let mut p = player(score.clone(), 100);
+        p.seek_to_tick(CURSOR);
         // A stale tempo from earlier playback must not survive new voices.
         p.player_params.lock().unwrap().set_tempo(99);
         p.initialize_voices_if_needed(RATE).unwrap();
         assert_eq!(p.tempo(), 245);
-        let mut reference = AudioPlayer::make_synthesizer(default_font(), RATE).unwrap();
-        reference.process_midi_message(0, 0xC0, 30, 0);
-        reference.process_midi_message(0, 0xB0, 7, 20);
-        let mut synths = p.synthesizers.lock().unwrap();
-        assert_eq!(synths.len(), 1);
-        assert!(probe(&mut synths[0]) == probe(&mut reference));
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
+
+        // The voice sounds as a fresh one given the channel state before the
+        // cursor, which differs from a voice with none.
+        let font = default_font();
+        let mut expected = AudioPlayer::make_synthesizer(font.clone(), RATE).unwrap();
+        replay_channel_state(
+            std::slice::from_mut(&mut expected),
+            score.state_before(CURSOR),
+            false,
+        );
+        let expected = probe(&mut expected);
+        let bare = probe(&mut AudioPlayer::make_synthesizer(font, RATE).unwrap());
+        assert!(expected != bare);
+        assert!(probe(&mut p.synthesizers.lock().unwrap()[0]) == expected);
     }
 
     #[test]
@@ -1868,5 +1895,184 @@ mod tests {
                 assert_eq!(mismatch, None, "{speed}% in {buffer_frames}-frame buffers");
             }
         }
+    }
+
+    #[test]
+    fn replacing_the_score_does_not_strike_again_a_note_delivered_at_the_cursor() {
+        // A church organ sustains for as long as the key is held.
+        let organ = MidiEvent::new_midi_message(1, 0, 0, 0xC0, 19, 0);
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                organ,
+                MidiEvent::new_note_on(960, 0, 60, 100, 0),
+                MidiEvent::new_note_off(200_000, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score.clone(), 100);
+        p.seek_to_tick(960);
+        p.play().unwrap();
+        // Eight frames deliver the note at 960 and move the cursor less
+        // than one tick (160 BPM at 48 kHz: 0.43 tick).
+        render_frames(&mut output, 8);
+        assert_eq!(p.get_current_tick(), 960);
+
+        // The replacement releases the held note. Struck again, the organ
+        // would still sound five seconds later.
+        p.replace_score(score).unwrap();
+        let after = render_seconds(&mut output, 5.);
+        assert!(peak(last_half_second(&after)) < 1e-4);
+    }
+
+    #[test]
+    fn replacing_the_score_keeps_the_changes_delivered_at_the_cursor() {
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                MidiEvent::new_tempo_change(960, 200),
+                MidiEvent::new_midi_message(960, 0, 0, 0xC0, 19, 0),
+                MidiEvent::new_note_off(9_600, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score.clone(), 100);
+        p.seek_to_tick(960);
+        assert_eq!(p.tempo(), 160);
+        p.play().unwrap();
+        render_frames(&mut output, 8);
+        assert_eq!(p.get_current_tick(), 960);
+        assert_eq!(p.tempo(), 200);
+
+        p.replace_score(score).unwrap();
+        assert_eq!(p.tempo(), 200);
+        // The organ program set at 960 is still in effect: a note struck
+        // now sustains.
+        p.synthesizers.lock().unwrap()[0].note_on(0, 60, 100);
+        let after = render_seconds(&mut output, 2.);
+        assert!(peak(last_half_second(&after)) > 1e-2);
+    }
+
+    #[test]
+    fn a_lost_output_closes_the_transport_gate() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        p.play().unwrap();
+        assert!(peak(&render_seconds(&mut output, 1.)) > 1e-2);
+
+        p.mark_output_failed();
+        let tick = p.get_current_tick();
+        // An output that still calls back after its failure renders
+        // silence and does not move the cursor.
+        let after = render_frames(&mut output, 48_000);
+        assert!(after.iter().all(|&s| s == 0.0));
+        assert_eq!(p.get_current_tick(), tick);
+        assert!(!p.stream.as_ref().unwrap().gate.is_playing());
+        assert!(!p.is_playing());
+        assert!(p.output_failed());
+
+        // Pause keeps the cursor and the report; a new output plays on
+        // from the cursor.
+        p.pause();
+        assert!(p.output_failed());
+        assert_eq!(p.get_current_tick(), tick);
+        let mut output = p.attach_offline_output(RATE, STEREO);
+        p.play().unwrap();
+        assert!(p.is_playing());
+        render_frames(&mut output, 480);
+        assert!(p.get_current_tick() > tick);
+    }
+
+    #[test]
+    fn pause_never_opens_an_output() {
+        let mut p = player(tempo_score(), 100);
+        p.pause();
+        assert!(!p.is_playing());
+        assert!(!p.output_failed());
+        assert!(p.stream.is_none());
+
+        // Nor reopens a failed one: that would replace the failed output
+        // (here with none, as an offline player opens no device).
+        let (mut p, _output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        p.play().unwrap();
+        p.mark_output_failed();
+        p.pause();
+        assert!(!p.is_playing());
+        assert!(p.stream.is_some());
+        assert!(p.output_failed());
+    }
+
+    #[test]
+    fn a_lost_output_is_reported_until_one_is_opened_again() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        // An offline output is already open.
+        p.prepare_output().unwrap();
+        assert!(!p.output_failed());
+        p.play().unwrap();
+        assert!(p.is_playing());
+        render_frames(&mut output, 4_800);
+
+        p.mark_output_failed();
+        assert!(p.output_failed());
+        assert!(!p.is_playing());
+        p.pause();
+        assert!(p.output_failed());
+        // Nothing but opening an output clears the report.
+        p.seek_to_tick(2_000);
+        assert!(p.output_failed());
+        p.replace_score(PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160))
+            .unwrap();
+        assert!(p.output_failed());
+        p.stop();
+        assert!(p.output_failed());
+        // A player with an offline output never falls back to a device.
+        let err = p.play().unwrap_err();
+        assert!(err.contains("audio device not found"), "{err}");
+        assert!(!p.is_playing());
+        assert!(p.stream.is_none());
+
+        let mut output = p.attach_offline_output(RATE, STEREO);
+        assert!(!p.output_failed());
+        p.play().unwrap();
+        assert!(p.is_playing());
+        assert!(peak(&render_seconds(&mut output, 0.5)) > 1e-2);
+    }
+
+    #[test]
+    fn new_voices_keep_the_changes_delivered_at_the_cursor() {
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                MidiEvent::new_tempo_change(960, 200),
+                MidiEvent::new_midi_message(960, 0, 0, 0xC0, 19, 0),
+                MidiEvent::new_note_off(9_600, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score, 100);
+        p.seek_to_tick(960);
+        p.play().unwrap();
+        render_frames(&mut output, 8);
+        assert_eq!(p.get_current_tick(), 960);
+        assert_eq!(p.tempo(), 200);
+
+        // The output is lost; a new one builds new voices at the cursor.
+        p.mark_output_failed();
+        let mut output = p.attach_offline_output(RATE, STEREO);
+        p.play().unwrap();
+        assert_eq!(p.get_current_tick(), 960);
+        assert_eq!(p.tempo(), 200, "tempo after rebuilding voices");
+        // The organ program set at 960 is still in effect.
+        p.synthesizers.lock().unwrap()[0].note_on(0, 60, 100);
+        let after = render_seconds(&mut output, 2.);
+        assert!(peak(last_half_second(&after)) > 1e-2, "organ program kept");
     }
 }
