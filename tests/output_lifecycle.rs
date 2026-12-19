@@ -85,3 +85,52 @@ fn toggle_pauses_resumes_and_stays_stopped_when_an_output_is_missing() {
     p.toggle_play();
     assert!(!p.is_playing());
 }
+
+#[test]
+fn callback_on_another_thread_observes_seek_swap_stop_and_play() {
+    use std::sync::mpsc::sync_channel;
+    use std::time::Duration;
+
+    let mut p = player();
+    let mut render = p.attach_offline_output(48_000, 2);
+    let (request, pending) = sync_channel::<()>(0);
+    let (reply, done) = sync_channel(0);
+    let worker = std::thread::spawn(move || {
+        while pending.recv().is_ok() {
+            let mut samples = [f32::NAN; 4096];
+            render(&mut samples);
+            assert!(samples.iter().all(|s| s.is_finite()));
+            reply.send(samples.iter().any(|&s| s != 0.0)).unwrap();
+        }
+    });
+    let buffer = || {
+        request.send(()).unwrap();
+        done.recv_timeout(Duration::from_secs(5)).unwrap()
+    };
+    p.play().unwrap();
+    assert!(buffer());
+    p.seek_to_tick(480);
+    p.replace_score(PreparedScore::from_tbt_events(
+        vec![
+            MidiEvent::new_note_on(480, 1, 67, 95, 0),
+            MidiEvent::new_note_off(960, 1, 67, 0),
+        ],
+        2,
+        120,
+    ))
+    .unwrap();
+    assert!(buffer());
+    assert!(p.get_current_tick() > 480);
+    p.stop();
+    assert!(!buffer());
+    assert_eq!(p.get_current_tick(), 0);
+    p.seek_to_tick(480);
+    p.play().unwrap();
+    assert!(buffer());
+    p.mark_output_failed();
+    let stopped = p.get_current_tick();
+    assert!(!buffer());
+    assert_eq!(p.get_current_tick(), stopped);
+    drop(request);
+    worker.join().unwrap();
+}

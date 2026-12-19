@@ -10,11 +10,12 @@ use std::sync::Arc;
 /// changes), both in score order.
 #[derive(Debug, Clone)]
 pub struct PreparedScore {
-    events: Vec<MidiEvent>,
+    // Retain the builder's allocation and share it with the live sequencer.
+    events: Arc<Vec<MidiEvent>>,
     first_tempo: u32,
     track_count: Option<usize>,
-    tempo_changes: Vec<(u32, u32)>, // (tick, BPM) in score order
-    messages: Vec<MidiEvent>,       // MidiMessage events in score order
+    tempo_changes: Arc<[(u32, u32)]>, // (tick, BPM) in score order
+    messages: Arc<[MidiEvent]>,       // Restorable channel settings
     // Present for GP measure navigation, which only the player does.
     #[cfg_attr(not(feature = "playback"), allow(dead_code))]
     song: Option<Arc<Song>>,
@@ -67,7 +68,7 @@ impl PreparedScore {
             .cloned()
             .collect();
         Self {
-            events,
+            events: Arc::new(events),
             first_tempo,
             track_count,
             tempo_changes,
@@ -79,6 +80,11 @@ impl PreparedScore {
     #[allow(clippy::missing_const_for_fn)]
     pub fn events(&self) -> &[MidiEvent] {
         &self.events
+    }
+
+    #[cfg(feature = "playback")]
+    pub(super) fn shared_events(&self) -> Arc<Vec<MidiEvent>> {
+        self.events.clone()
     }
 
     pub const fn first_tempo(&self) -> u32 {

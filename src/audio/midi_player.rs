@@ -127,7 +127,7 @@ impl AudioPlayer {
             solo_track_id,
         )));
 
-        let midi_sequencer = MidiSequencer::new(score.events().to_vec());
+        let midi_sequencer = MidiSequencer::from_shared(score.shared_events());
 
         let synthesizers = Arc::new(Mutex::new(Vec::new()));
         let sequencer = Arc::new(Mutex::new(midi_sequencer));
@@ -432,7 +432,7 @@ impl AudioPlayer {
         if score.track_count().is_some() != self.score.track_count().is_some() {
             return Err("score kind changed".to_string());
         }
-        let events = score.events().to_vec();
+        let events = score.shared_events();
         // Voices for TabIt tracks the edit added, built before the callback
         // is held off. None exist before the first play.
         let voice_count = score.track_count().unwrap_or(1);
@@ -459,7 +459,7 @@ impl AudioPlayer {
         // released before the next is taken (see `AudioPlayer`).
         let transport = self.stream.as_ref().map(|s| s.gate.render.lock().unwrap());
         let previous = std::mem::replace(&mut self.score, score);
-        let replaced = self.sequencer.lock().unwrap().replace_events(events);
+        let replaced = self.sequencer.lock().unwrap().replace_shared(events);
         {
             let mut synthesizers = self.synthesizers.lock().unwrap();
             if !synthesizers.is_empty() {
@@ -1445,6 +1445,43 @@ mod tests {
         let after = render_seconds(&mut output, 2.);
         assert!(p.get_current_tick() > tick);
         assert!(peak(&after) > 1e-2, "track 0 plays its note");
+    }
+
+    #[test]
+    fn player_and_sequencer_share_one_event_trace_across_gp_swaps() {
+        use crate::{parse_gp_data, MidiBuilder};
+        let load = |path: &str| {
+            let bytes = std::fs::read(path).unwrap();
+            let song = Arc::new(parse_gp_data(&bytes).unwrap());
+            let expected = MidiBuilder::new().build_for_song(&song);
+            let score = PreparedScore::from_song(song.clone());
+            assert_eq!(
+                (score.first_tempo(), score.track_count()),
+                (song.tempo.value, None)
+            );
+            assert!(score.events() == expected.as_slice());
+            score
+        };
+        let first = load("test-files/canon_rock.gp4");
+        let second = load("test-files/Meshuggah - Bleed.gp5");
+        let (mut p, mut output) = offline_player(first.clone(), 100);
+        let shared = |p: &AudioPlayer, score: &PreparedScore| {
+            let seq = p.sequencer.lock().unwrap();
+            assert!(std::ptr::eq(score.events(), p.score.events()));
+            assert!(std::ptr::eq(score.events(), seq.events()));
+        };
+        shared(&p, &first);
+        p.play().unwrap();
+        render_frames(&mut output, 4_800);
+        let tick = p.get_current_tick();
+        assert!(tick > 0);
+        p.replace_score(second.clone()).unwrap();
+        shared(&p, &second);
+        assert_eq!(p.get_current_tick(), tick);
+        assert!(p.is_playing());
+        render_frames(&mut output, 4_800);
+        assert!(p.get_current_tick() > tick);
+        assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
     }
 
     #[test]

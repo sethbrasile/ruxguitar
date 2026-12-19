@@ -1,17 +1,22 @@
 use crate::audio::midi_event::MidiEvent;
+use std::sync::Arc;
 const QUARTER_TICKS: u64 = 960;
 
 pub struct MidiSequencer {
-    current_tick: u32,             // current Midi tick
-    last_tick: u32,                // last Midi tick
-    tick_fraction: u64,            // fractional tick numerator at the output sample rate
-    sorted_events: Vec<MidiEvent>, // sorted Midi events
-    next_event: usize,             // first event not yet delivered
-    drained_tick: Option<u32>,     // most recent drain since the last seek
+    current_tick: u32,                  // current Midi tick
+    last_tick: u32,                     // last Midi tick
+    tick_fraction: u64,                 // fractional tick numerator at the output sample rate
+    sorted_events: Arc<Vec<MidiEvent>>, // sorted Midi events
+    next_event: usize,                  // first event not yet delivered
+    drained_tick: Option<u32>,          // most recent drain since the last seek
 }
 
 impl MidiSequencer {
     pub fn new(sorted_events: Vec<MidiEvent>) -> Self {
+        Self::from_shared(Arc::new(sorted_events))
+    }
+
+    pub(super) fn from_shared(sorted_events: Arc<Vec<MidiEvent>>) -> Self {
         // events are sorted by tick
         assert!(sorted_events
             .as_slice()
@@ -56,6 +61,14 @@ impl MidiSequencer {
     /// Swap the score without replaying an already delivered tick. Clamp
     /// a position beyond the new end with nothing left to deliver.
     pub fn replace_events(&mut self, sorted_events: Vec<MidiEvent>) -> Vec<MidiEvent> {
+        // A standalone sequencer owns its old vector exclusively.
+        Arc::unwrap_or_clone(self.replace_shared(Arc::new(sorted_events)))
+    }
+
+    pub(super) fn replace_shared(
+        &mut self,
+        sorted_events: Arc<Vec<MidiEvent>>,
+    ) -> Arc<Vec<MidiEvent>> {
         // `PreparedScore` checks the order when it is built; this runs with
         // the sequencer locked.
         debug_assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
