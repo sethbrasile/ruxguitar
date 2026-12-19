@@ -7,6 +7,9 @@ pub struct MidiSequencer {
     tick_fraction: u64,            // fractional tick numerator at the output sample rate
     sorted_events: Vec<MidiEvent>, // sorted Midi events
     next_event: usize,             // first event not yet delivered
+    // The events at `current_tick` have been delivered: the renderer drained
+    // them and the cursor has not reached the next tick since.
+    delivered_at_tick: bool,
 }
 
 impl MidiSequencer {
@@ -22,6 +25,7 @@ impl MidiSequencer {
             tick_fraction: 0,
             sorted_events,
             next_event: 0,
+            delivered_at_tick: false,
         }
     }
 
@@ -35,26 +39,33 @@ impl MidiSequencer {
         self.last_tick = tick;
         self.current_tick = tick;
         self.tick_fraction = 0;
+        self.delivered_at_tick = false;
         self.next_event = self
             .sorted_events
             .partition_point(|event| event.tick < tick);
     }
 
     /// Swap in `sorted_events` at the current position and return the
-    /// events replaced. Events before the position count as delivered and
-    /// the rest are due; a position beyond the last event moves back to it,
-    /// with nothing left to deliver.
+    /// events replaced. Events before the position count as delivered, and
+    /// so do those at it once the renderer has drained that tick; the rest
+    /// are due. A position beyond the last event moves back to it, with
+    /// nothing left to deliver.
     pub fn replace_events(&mut self, sorted_events: Vec<MidiEvent>) -> Vec<MidiEvent> {
         // `PreparedScore` checks the order when it is built; this runs with
         // the sequencer locked.
         debug_assert!(sorted_events.windows(2).all(|w| w[0].tick <= w[1].tick));
         let tick = self.current_tick;
-        self.next_event = sorted_events.partition_point(|event| event.tick < tick);
+        self.next_event = if self.delivered_at_tick {
+            sorted_events.partition_point(|event| event.tick <= tick)
+        } else {
+            sorted_events.partition_point(|event| event.tick < tick)
+        };
         let end = sorted_events.last().map_or(0, |event| event.tick);
         if tick > end {
             self.current_tick = end;
             self.last_tick = end;
             self.tick_fraction = 0;
+            self.delivered_at_tick = true;
         }
         std::mem::replace(&mut self.sorted_events, sorted_events)
     }
@@ -65,6 +76,12 @@ impl MidiSequencer {
         self.last_tick = 0;
         self.tick_fraction = 0;
         self.next_event = 0;
+        self.delivered_at_tick = false;
+    }
+
+    /// The renderer has delivered the events at the current tick.
+    pub const fn delivered_at_tick(&self) -> bool {
+        self.delivered_at_tick
     }
 
     pub const fn get_tick(&self) -> u32 {
@@ -76,6 +93,7 @@ impl MidiSequencer {
     }
 
     pub fn get_next_events(&mut self) -> Option<&[MidiEvent]> {
+        self.delivered_at_tick = true;
         if self.next_event == self.sorted_events.len() {
             return None;
         }
@@ -115,6 +133,9 @@ impl MidiSequencer {
         self.current_tick = self
             .current_tick
             .saturating_add(delta.min(u128::from(u32::MAX)) as u32);
+        if self.current_tick != self.last_tick {
+            self.delivered_at_tick = false;
+        }
         self.tick_fraction = (numerator % u128::from(denominator)) as u64;
     }
 
@@ -123,6 +144,9 @@ impl MidiSequencer {
     pub fn advance_tick(&mut self, tick: u32) {
         self.last_tick = self.current_tick;
         self.current_tick += tick;
+        if tick > 0 {
+            self.delivered_at_tick = false;
+        }
     }
 }
 
@@ -208,6 +232,27 @@ mod tests {
         sequencer.replace_events(edited);
         assert_eq!(sequencer.get_tick(), 480);
         assert!(sequencer.get_next_events().is_none());
+    }
+
+    #[test]
+    fn replacing_events_after_the_cursor_tick_was_drained_does_not_deliver_it_again() {
+        let events = vec![
+            MidiEvent::new_note_on(160, 0, 45, 95, 0),
+            MidiEvent::new_note_off(320, 0, 45, 0),
+        ];
+        let mut sequencer = MidiSequencer::new(events.clone());
+        sequencer.set_tick(160);
+        // Before the renderer drains the tick, its events are due.
+        sequencer.replace_events(events.clone());
+        assert_eq!(sequencer.get_next_events().unwrap(), &events[..1]);
+        // Rendering less than a tick keeps the cursor on 160.
+        sequencer.advance_frames(120, 8, 48_000);
+        assert_eq!(sequencer.get_tick(), 160);
+        sequencer.replace_events(events.clone());
+        assert!(sequencer.get_next_events().unwrap().is_empty());
+        // The next tick is reached as usual.
+        sequencer.advance_tick(160);
+        assert_eq!(sequencer.get_next_events().unwrap(), &events[1..]);
     }
 
     #[test]

@@ -477,11 +477,18 @@ impl AudioPlayer {
         let transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
         let previous = std::mem::replace(&mut self.score, score);
         // Everything before the old cursor has been played, even where the
-        // cursor is clamped back to a shorter score's end.
+        // cursor is clamped back to a shorter score's end, and so has the
+        // cursor tick itself once the renderer delivered it: its events are
+        // then not fired again, so their state is installed here.
         let (played_before, replaced) = {
             let mut sequencer = self.sequencer.lock().unwrap();
             let tick = sequencer.get_tick();
-            (tick, sequencer.replace_events(events))
+            let played_before = if sequencer.delivered_at_tick() {
+                tick.saturating_add(1)
+            } else {
+                tick
+            };
+            (played_before, sequencer.replace_events(events))
         };
         {
             let mut synthesizers = self.synthesizers.lock().unwrap();
@@ -1288,6 +1295,62 @@ mod tests {
         p.replace_score(edited).unwrap();
         let after = render_seconds(&mut output, 5.);
         assert!(peak(last_half_second(&after)) < 1e-4);
+    }
+
+    #[test]
+    fn replacing_the_score_does_not_strike_again_a_note_delivered_at_the_cursor() {
+        // A church organ sustains for as long as the key is held.
+        let organ = MidiEvent::new_midi_message(1, 0, 0, 0xC0, 19, 0);
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                organ,
+                MidiEvent::new_note_on(960, 0, 60, 100, 0),
+                MidiEvent::new_note_off(200_000, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score.clone(), 100);
+        p.seek_to_tick(960);
+        p.play().unwrap();
+        // Eight frames deliver the note at 960 and move the cursor less
+        // than one tick (160 BPM at 48 kHz: 0.43 tick).
+        render_frames(&mut output, 8);
+        assert_eq!(p.get_current_tick(), 960);
+
+        // The replacement releases the held note. Struck again, the organ
+        // would still sound five seconds later.
+        p.replace_score(score).unwrap();
+        let after = render_seconds(&mut output, 5.);
+        assert!(peak(last_half_second(&after)) < 1e-4);
+    }
+
+    #[test]
+    fn replacing_the_score_keeps_the_changes_delivered_at_the_cursor() {
+        let score = PreparedScore::from_tbt_events(
+            vec![
+                MidiEvent::new_tempo_change(960, 200),
+                MidiEvent::new_midi_message(960, 0, 0, 0xC0, 19, 0),
+                MidiEvent::new_note_off(9_600, 0, 60, 0),
+            ],
+            1,
+            160,
+        );
+        let (mut p, mut output) = offline_player(score.clone(), 100);
+        p.seek_to_tick(960);
+        assert_eq!(p.tempo(), 160);
+        p.play().unwrap();
+        render_frames(&mut output, 8);
+        assert_eq!(p.get_current_tick(), 960);
+        assert_eq!(p.tempo(), 200);
+
+        p.replace_score(score).unwrap();
+        assert_eq!(p.tempo(), 200);
+        // The organ program set at 960 is still in effect: a note struck
+        // now sustains.
+        p.synthesizers.lock().unwrap()[0].note_on(0, 60, 100);
+        let after = render_seconds(&mut output, 2.);
+        assert!(peak(last_half_second(&after)) > 1e-2);
     }
 
     #[test]
