@@ -9,14 +9,14 @@ use cpal::DefaultStreamConfigError;
 use rustysynth::{SoundFont, Synthesizer, SynthesizerSettings};
 use std::fs::File;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch::Sender;
 
 /// Default sound font file is embedded in the binary (6MB)
 const TIMIDITY_SOUND_FONT: &[u8] = include_bytes!("../../resources/TimGM6mb.sf2");
 
-/// Lock order: the output callback holds the transport gate (`playing`) and,
+/// Lock order: the output callback holds the transport gate (`render`) and,
 /// while it is open, nests `player_params` -> `sequencer` -> `synthesizers`.
 /// Player methods never nest those three: each is released before the next
 /// is taken. To change the cursor, tempo and voices together, a method
@@ -24,9 +24,8 @@ const TIMIDITY_SOUND_FONT: &[u8] = include_bytes!("../../resources/TimGM6mb.sf2"
 /// first (stop), so the callback cannot see a half-made change; voice
 /// initialization runs only while the gate is closed.
 pub struct AudioPlayer {
-    is_playing: bool,
-    score: PreparedScore,         // Events, tempo and channel-state indexes
-    stream: Option<OutputStream>, // Audio output stream (not Send/Sync)
+    score: PreparedScore,                 // Events, tempo and channel-state indexes
+    stream: Option<OutputStream>,         // Audio output stream (not Send/Sync)
     sequencer: Arc<Mutex<MidiSequencer>>, // Need a handle to reset sequencer
     player_params: Arc<Mutex<MidiPlayerParams>>, // Use to communicate play changes to sequencer
     synthesizers: Arc<Mutex<Vec<Synthesizer>>>, // One synth per track for TBT
@@ -133,7 +132,6 @@ impl AudioPlayer {
         let synthesizers = Arc::new(Mutex::new(Vec::new()));
         let sequencer = Arc::new(Mutex::new(midi_sequencer));
         Ok(Self {
-            is_playing: false,
             score,
             stream: None,
             keep_ready: false,
@@ -163,14 +161,14 @@ impl AudioPlayer {
     }
 
     pub fn is_playing(&self) -> bool {
-        self.is_playing && self.stream.is_some() && !self.output_failed()
+        self.stream.as_ref().is_some_and(|s| s.gate.is_playing())
     }
 
     /// An output exists and its device reported that it is gone.
+    /// Read this before calling [`Self::play`] or [`Self::prepare_output`].
+    /// Retrying discards the failed output, even if the new open fails.
     pub fn output_failed(&self) -> bool {
-        self.stream
-            .as_ref()
-            .is_some_and(|s| s.failed.load(Ordering::Relaxed))
+        self.stream.as_ref().is_some_and(|s| s.gate.failed())
     }
 
     /// The ordered trace currently held by the production sequencer.
@@ -235,7 +233,6 @@ impl AudioPlayer {
     fn open_output(&mut self) -> Result<(), AudioStreamError> {
         if self.output_failed() {
             self.stream.take();
-            self.is_playing = false;
             self.synthesizers.lock().unwrap().clear();
         }
         if self.stream.is_none() {
@@ -263,19 +260,15 @@ impl AudioPlayer {
         channels: usize,
     ) -> Box<dyn FnMut(&mut [f32]) + Send> {
         self.devices_disabled = true;
-        if let Some(previous) = self.stream.take() {
-            *previous.playing.lock().unwrap() = false;
-        }
-        self.is_playing = false;
+        self.stream.take();
         // Voices are built for an output's sample rate.
         self.synthesizers.lock().unwrap().clear();
-        let playing = Arc::new(Mutex::new(false));
-        let callback = output_callback(self, playing.clone(), sample_rate, channels, 0);
+        let gate = Arc::new(OutputGate::default());
+        let callback = output_callback(self, gate.clone(), sample_rate, channels, 0);
         self.stream = Some(OutputStream {
             stream: None,
             sample_rate,
-            playing,
-            failed: Arc::new(AtomicBool::new(false)),
+            gate,
         });
         Box::new(callback)
     }
@@ -291,20 +284,19 @@ impl AudioPlayer {
     #[doc(hidden)]
     pub fn mark_output_failed(&self) {
         if let Some(output) = &self.stream {
-            output.failed.store(true, Ordering::Relaxed);
+            output.gate.fail();
         }
     }
 
     pub fn stop(&mut self) {
         if let Some(output) = &self.stream {
-            *output.playing.lock().unwrap() = false;
+            output.gate.pause();
         }
         // Release an idle device. An offline output is never reopened by the
         // player, so it stays.
         if !self.keep_ready && self.stream.as_ref().is_some_and(|s| s.stream.is_some()) {
             self.stream.take();
         }
-        self.is_playing = false;
         self.sequencer.lock().unwrap().reset_ticks();
         self.player_params
             .lock()
@@ -344,17 +336,13 @@ impl AudioPlayer {
                     .map_err(|e| AudioStreamError::StreamPlayError(e.to_string()).to_string())?;
             }
         }
-        Ok(Some(|| {
-            *output.playing.lock().unwrap() = true;
-            self.is_playing = true;
-        }))
+        Ok(Some(|| output.gate.start()))
     }
 
     /// Hold the score at the cursor. Never opens or reopens an output.
     pub fn pause(&mut self) {
         if let Some(output) = &self.stream {
-            *output.playing.lock().unwrap() = false;
-            if self.is_playing && !self.keep_ready {
+            if output.gate.pause() && !self.keep_ready {
                 if let Some(stream) = &output.stream {
                     if let Err(err) = stream.pause() {
                         log::error!("Failed to pause audio stream: {err}");
@@ -362,7 +350,6 @@ impl AudioPlayer {
                 }
             }
         }
-        self.is_playing = false;
     }
 
     pub fn toggle_play(&mut self) {
@@ -428,7 +415,7 @@ impl AudioPlayer {
     pub fn seek_to_tick(&mut self, tick: u32) {
         // Exclude the callback while changing tempo, cursor and voices. Each
         // lock below is released before the next is taken (see `AudioPlayer`).
-        let _transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
+        let _transport = self.stream.as_ref().map(|s| s.gate.render.lock().unwrap());
         self.sequencer.lock().unwrap().set_tick(tick);
         self.restore_cursor_state();
     }
@@ -465,22 +452,27 @@ impl AudioPlayer {
             None => Vec::new(),
         };
 
+        // Removed voices own large buffers. Reserve their destination
+        // before the swap and release them after the callback can resume.
+        let mut removed = Vec::with_capacity(current_count.saturating_sub(voice_count));
         // Exclude the callback for the whole swap. Each lock below is
         // released before the next is taken (see `AudioPlayer`).
-        let transport = self.stream.as_ref().map(|s| s.playing.lock().unwrap());
+        let transport = self.stream.as_ref().map(|s| s.gate.render.lock().unwrap());
         let previous = std::mem::replace(&mut self.score, score);
         let replaced = self.sequencer.lock().unwrap().replace_events(events);
         {
             let mut synthesizers = self.synthesizers.lock().unwrap();
             if !synthesizers.is_empty() {
-                synthesizers.truncate(voice_count);
+                if synthesizers.len() > voice_count {
+                    removed.extend(synthesizers.drain(voice_count..));
+                }
                 synthesizers.extend(added);
             }
         }
         self.restore_cursor_state();
         // Free the old score once the callback may run again.
         drop(transport);
-        drop((previous, replaced));
+        drop((previous, replaced, removed));
         Ok(())
     }
 
@@ -559,11 +551,68 @@ fn load_sound_font(path: Option<PathBuf>) -> Result<SoundFont, String> {
         .map_err(|err| format!("failed to read sound font {}: {err}", path.display()))
 }
 
+/// Each device owns a separate gate. The state is the sole source of
+/// truth for both the callback and the player. Failure is terminal and
+/// the device error handler never waits for a render. The mutex still
+/// serializes cursor/voice changes with any render already in progress.
+#[derive(Default)]
+struct OutputGate {
+    render: Mutex<()>,
+    state: AtomicU8,
+}
+
+impl OutputGate {
+    const PAUSED: u8 = 0;
+    const PLAYING: u8 = 1;
+    const FAILED: u8 = 2;
+
+    fn is_playing(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::PLAYING
+    }
+
+    fn failed(&self) -> bool {
+        self.state.load(Ordering::Acquire) == Self::FAILED
+    }
+
+    fn fail(&self) {
+        self.state.store(Self::FAILED, Ordering::Release);
+    }
+
+    fn start(&self) {
+        // A failure between preparation and start must win.
+        let _ = self.state.compare_exchange(
+            Self::PAUSED,
+            Self::PLAYING,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
+    }
+
+    fn pause(&self) -> bool {
+        let _render = self.render.lock().unwrap();
+        self.state
+            .compare_exchange(
+                Self::PLAYING,
+                Self::PAUSED,
+                Ordering::Release,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+}
+
 struct OutputStream {
     stream: Option<cpal::Stream>, // None for an offline output
     sample_rate: u32,
-    playing: Arc<Mutex<bool>>,
-    failed: Arc<AtomicBool>,
+    gate: Arc<OutputGate>,
+}
+
+impl Drop for OutputStream {
+    fn drop(&mut self) {
+        // Wait out an old callback before a new output can reuse its voices.
+        // Release the mutex before CPAL joins the stream thread.
+        self.gate.pause();
+    }
 }
 
 /// Start the physical stream independently of the score transport.
@@ -594,7 +643,7 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     );
 
     let channels = usize::from(stream_config.channels);
-    let playing = Arc::new(Mutex::new(false));
+    let gate = Arc::new(OutputGate::default());
     // An immediate Play on a newly opened score may arrive during HDMI wake.
     // Allow half a second of silent output from open, including time already
     // spent with the score stopped. Warm plays have no additional lead-in.
@@ -605,16 +654,15 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     };
     let mut render = output_callback(
         player,
-        playing.clone(),
+        gate.clone(),
         sample_rate,
         channels,
         warmup_frames * channels,
     );
-    let failed = Arc::new(AtomicBool::new(false));
-    let failed_callback = failed.clone();
+    let failed_callback = gate.clone();
     let err_fn = move |err| {
         if matches!(err, cpal::StreamError::DeviceNotAvailable) {
-            failed_callback.store(true, Ordering::Relaxed);
+            failed_callback.fail();
         }
         log::error!("an error occurred on stream: {err}");
     };
@@ -633,8 +681,7 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     Ok(OutputStream {
         stream: Some(stream),
         sample_rate,
-        playing,
-        failed,
+        gate,
     })
 }
 
@@ -642,7 +689,7 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
 /// score renderer. Device and offline outputs both use it.
 fn output_callback(
     player: &AudioPlayer,
-    playing: Arc<Mutex<bool>>,
+    gate: Arc<OutputGate>,
     sample_rate: u32,
     channels: usize,
     warmup_samples: usize,
@@ -656,21 +703,21 @@ fn output_callback(
         sample_rate,
         channels,
     );
-    transport_output(render, playing, warmup_samples)
+    transport_output(render, gate, warmup_samples)
 }
 
 fn transport_output(
     mut render: impl FnMut(&mut [f32]),
-    playing: Arc<Mutex<bool>>,
+    gate: Arc<OutputGate>,
     mut warmup_samples: usize,
 ) -> impl FnMut(&mut [f32]) {
     move |output| {
-        let playing = playing.lock().unwrap();
+        let _render = gate.render.lock().unwrap();
         let silent_count = warmup_samples.min(output.len());
         let (warmup, ready) = output.split_at_mut(silent_count);
         warmup.fill(0.0);
         warmup_samples -= silent_count;
-        if *playing {
+        if gate.is_playing() {
             if !ready.is_empty() {
                 render(ready);
             }
@@ -841,10 +888,15 @@ mod tests {
         AudioPlayer::from_prepared(score, tempo_percentage, None, Arc::new(sender))
     }
 
-    // Drive the same frame clock and play/pause gate as the output device.
-    // This needs no hardware.
-    fn test_renderer(player: &AudioPlayer, playing: Arc<Mutex<bool>>) -> impl FnMut(usize) {
-        let mut callback = output_callback(player, playing, RATE, 1, 0);
+    fn open_gate() -> Arc<OutputGate> {
+        let gate = Arc::new(OutputGate::default());
+        gate.start();
+        gate
+    }
+
+    // Drive the same frame clock and gate as an output device.
+    fn test_renderer(player: &AudioPlayer) -> impl FnMut(usize) {
+        let mut callback = output_callback(player, open_gate(), RATE, 1, 0);
         move |mut frames| {
             let mut buffer = [0.; 512];
             while frames > 0 {
@@ -890,7 +942,7 @@ mod tests {
         p.seek_to_tick(16_320);
         assert_eq!(p.tempo(), 160);
         p.initialize_voices_if_needed(RATE).unwrap();
-        let mut render = test_renderer(&p, Arc::new(Mutex::new(true)));
+        let mut render = test_renderer(&p);
         render(1);
         assert_eq!(p.tempo(), 245);
 
@@ -1090,7 +1142,7 @@ mod tests {
 
     #[test]
     fn opening_and_idling_the_output_preserves_the_first_score_sample() {
-        let playing = Arc::new(Mutex::new(false));
+        let gate = Arc::new(OutputGate::default());
         let mut next = 1;
         let mut output = transport_output(
             |buf| {
@@ -1099,21 +1151,21 @@ mod tests {
                     next += 1;
                 }
             },
-            playing.clone(),
+            gate.clone(),
             6,
         );
         let mut buf = [f32::NAN; 4];
         output(&mut buf);
         assert_eq!(buf, [0.; 4]);
-        *playing.lock().unwrap() = true;
+        gate.start();
         output(&mut buf);
         assert_eq!(buf, [0., 0., 1., 2.]);
-        *playing.lock().unwrap() = false;
+        gate.pause();
         for _ in 0..10 {
             output(&mut buf);
             assert_eq!(buf, [0.; 4]);
         }
-        *playing.lock().unwrap() = true;
+        gate.start();
         output(&mut buf);
         assert_eq!(buf, [3., 4., 5., 6.]);
     }
@@ -1474,7 +1526,21 @@ mod tests {
     }
 
     #[test]
-    fn a_lost_output_is_reported_until_one_is_opened_again() {
+    fn a_device_error_between_preparation_and_start_cannot_reopen_the_gate() {
+        let (mut p, mut output) = offline_player(tempo_score(), 100);
+        let gate = p.stream.as_ref().unwrap().gate.clone();
+        let start = p.prepare_play().unwrap().unwrap();
+        gate.fail();
+        start();
+        assert!(p.output_failed() && !p.is_playing());
+        assert!(render_frames(&mut output, 1_024).iter().all(|&s| s == 0.0));
+        assert_eq!(p.get_current_tick(), 0);
+        p.pause();
+        assert!(p.output_failed());
+    }
+
+    #[test]
+    fn a_lost_output_is_reported_until_a_reopen_attempt() {
         let (mut p, mut output) = offline_player(
             PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
             100,
@@ -1496,6 +1562,7 @@ mod tests {
         assert!(err.contains("audio device not found"), "{err}");
         assert!(!p.is_playing());
         assert!(p.stream.is_none());
+        assert!(!p.output_failed());
 
         let mut output = p.attach_offline_output(RATE, STEREO);
         assert!(!p.output_failed());
@@ -1554,8 +1621,9 @@ mod tests {
     }
 
     #[test]
-    fn pause_never_opens_an_output() {
+    fn pause_with_no_player_output_leaves_it_absent() {
         let mut p = player(tempo_score(), 100);
+        p.set_output_unavailable();
         p.pause();
         assert!(!p.is_playing());
         assert!(!p.output_failed());
@@ -1667,7 +1735,7 @@ mod tests {
             // The loop ends quiet. Render the voices themselves: the player's
             // own gate is closed. The run plays on to the score's note-offs.
             p.pause();
-            let mut tail = output_callback(&p, Arc::new(Mutex::new(true)), RATE, 1, 0);
+            let mut tail = output_callback(&p, open_gate(), RATE, 1, 0);
             let mut samples = vec![f32::NAN; 5 * RATE as usize];
             for buffer in samples.chunks_mut(480) {
                 tail(buffer);
