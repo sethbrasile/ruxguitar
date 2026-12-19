@@ -527,7 +527,7 @@ fn read_delta_list_chunk_raw(input: &[u8]) -> IResult<&[u8], Vec<u8>> {
 /// Compute the total slot count from accumulated delta list pairs.
 ///
 /// This counts the sum of all increments in the pairs.
-fn compute_delta_list_count(pairs: &[u8]) -> usize {
+const fn compute_delta_list_count(pairs: &[u8]) -> usize {
     let mut count = 0usize;
     let mut pos = 0usize;
 
@@ -2123,13 +2123,8 @@ mod tests {
 
     #[test]
     fn test_raw_track_effect_codes_and_errors() {
-        let mut slots = vec![0u8; 20];
-        slots[16] = b'D';
-        slots[19] = 7;
-        let mut raw = vec![1, 0, 20, 0];
         // Fill 20 slots using one pair per distinct run.
-        raw.clear();
-        raw.extend_from_slice(&3u16.to_le_bytes());
+        let mut raw = 3u16.to_le_bytes().to_vec();
         raw.extend_from_slice(&[16, 0, 1, b'D', 3, 7]);
         let (_, (notes, effects)) = parse_track_notes(&raw, 1).unwrap();
         assert!(notes.is_empty());

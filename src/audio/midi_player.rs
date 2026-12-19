@@ -1817,7 +1817,7 @@ mod tests {
     #[test]
     fn renders_four_triplet_attacks_at_their_frame_offsets() {
         const RATE: u32 = 48_000;
-        let font = Arc::new(SoundFont::new(&mut TIMIDITY_SOUND_FONT.as_ref()).unwrap());
+        let font = default_font();
         let notes = [(0, 45), (160, 46), (320, 47), (480, 49)];
         let mut events = Vec::new();
         for (i, &(tick, key)) in notes.iter().enumerate() {
@@ -1863,10 +1863,8 @@ mod tests {
                 for buffer in output.chunks_mut(2 * buffer_frames) {
                     render(buffer);
                 }
-                let mismatch = output
-                    .chunks_exact(2)
-                    .enumerate()
-                    .position(|(i, sample)| sample != [left[i], right[i]]);
+                let mismatch = (0..frames)
+                    .find(|&i| output[2 * i] != left[i] || output[2 * i + 1] != right[i]);
                 assert_eq!(mismatch, None, "{speed}% in {buffer_frames}-frame buffers");
             }
         }

@@ -67,7 +67,7 @@ impl ExactTick {
     }
 }
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
+const fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let rem = a % b;
         a = b;
@@ -293,9 +293,8 @@ impl TbtTimeline {
         if tick.denominator == 0 {
             return Err(invalid("zero time denominator"));
         }
-        let whole = tick.numerator / tick.denominator;
         let end = u128::from(self.boundaries.last().unwrap().space) * TICKS_PER_SPACE;
-        if whole > end || (whole == end && tick.numerator % tick.denominator != 0) {
+        if tick.numerator.div_ceil(tick.denominator) > end {
             return Err(invalid("time after score end"));
         }
         if tick == ExactTick::new(end, 1)? {
@@ -336,6 +335,23 @@ mod tests {
                 controls: vec![],
             }],
         }
+    }
+
+    #[test]
+    fn a_fraction_past_the_end_is_outside_the_score() {
+        let timeline = sample(vec![], 4, 4);
+        let end = 4 * TICKS_PER_SPACE;
+        let before = ExactTick::new(3 * end - 1, 3).unwrap();
+        let after = ExactTick::new(3 * end + 1, 3).unwrap();
+        assert_eq!(timeline.bar_at(before).unwrap(), Some(0));
+        assert_eq!(
+            timeline.bar_at(ExactTick::new(end, 1).unwrap()).unwrap(),
+            None
+        );
+        assert!(timeline.bar_at(after).is_err());
+        assert!(timeline
+            .bar_at(ExactTick::new(u128::MAX, 2).unwrap())
+            .is_err());
     }
 
     #[test]

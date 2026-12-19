@@ -128,7 +128,7 @@ impl TbtPlayback {
     }
 }
 
-fn control_message(
+const fn control_message(
     tick: u32,
     track: usize,
     channel: i32,
@@ -138,8 +138,15 @@ fn control_message(
     MidiEvent::new_midi_message(tick, track, channel, 0xB0, controller, value)
 }
 
-fn program_message(tick: u32, track: usize, channel: i32, program: i32) -> MidiEvent {
+const fn program_message(tick: u32, track: usize, channel: i32, program: i32) -> MidiEvent {
     MidiEvent::new_midi_message(tick, track, channel, 0xC0, program & 0x7f, 0)
+}
+
+#[derive(Default)]
+struct CellEvents<'a> {
+    stops: Vec<u8>,
+    controls: Vec<usize>,
+    attacks: Vec<&'a TbtAttack>,
 }
 
 /// The returned trace is the precise trace handed to `AudioPlayer`.
@@ -184,18 +191,26 @@ pub fn build_tbt_events(playback: &TbtPlayback) -> Result<Vec<MidiEvent>, RuxErr
                 );
             }
         }
-        let mut by_cell: BTreeMap<u32, (Vec<u8>, Vec<usize>, Vec<&TbtAttack>)> = BTreeMap::new();
+        let mut by_cell: BTreeMap<u32, CellEvents<'_>> = BTreeMap::new();
         for stop in &timeline.stops {
-            by_cell.entry(stop.cell).or_default().0.push(stop.string);
+            by_cell
+                .entry(stop.cell)
+                .or_default()
+                .stops
+                .push(stop.string);
         }
         for (index, control) in timeline.controls.iter().enumerate() {
-            by_cell.entry(control.space).or_default().1.push(index);
+            by_cell
+                .entry(control.space)
+                .or_default()
+                .controls
+                .push(index);
         }
         for attack in &track.attacks {
-            by_cell.entry(attack.cell).or_default().2.push(attack);
+            by_cell.entry(attack.cell).or_default().attacks.push(attack);
         }
         let mut string_events: [Vec<u32>; 8] = std::array::from_fn(|_| Vec::new());
-        for (&cell, (stops, _, attacks)) in &by_cell {
+        for (&cell, CellEvents { stops, attacks, .. }) in &by_cell {
             for string in stops {
                 string_events[*string as usize].push(cell);
             }
@@ -212,7 +227,15 @@ pub fn build_tbt_events(playback: &TbtPlayback) -> Result<Vec<MidiEvent>, RuxErr
         let mut current_program = track.program & 0x7f;
         let mut dont_ring = track.program & 0x80 != 0;
         let mut current_tempo = playback.tempo;
-        for (cell, (stops, controls, attacks)) in by_cell {
+        for (
+            cell,
+            CellEvents {
+                stops,
+                mut controls,
+                mut attacks,
+            },
+        ) in by_cell
+        {
             let tick = ENGINE_START
                 .checked_add(playback.timeline.time_at(track_idx, cell)?.rounded_tick()?)
                 .ok_or_else(|| invalid("event tick overflow"))?;
@@ -225,7 +248,6 @@ pub fn build_tbt_events(playback: &TbtPlayback) -> Result<Vec<MidiEvent>, RuxErr
                     );
                 }
             }
-            let mut controls = controls;
             controls.sort_by_key(|index| timeline.controls[*index].source_order);
             for index in controls {
                 let control = &timeline.controls[index];
@@ -309,7 +331,6 @@ pub fn build_tbt_events(playback: &TbtPlayback) -> Result<Vec<MidiEvent>, RuxErr
                     _ => {}
                 }
             }
-            let mut attacks = attacks;
             attacks.sort_by_key(|attack| attack.string);
             if dont_ring && !attacks.is_empty() {
                 for (string, sounding) in active.iter_mut().enumerate() {
