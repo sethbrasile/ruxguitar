@@ -1047,6 +1047,45 @@ mod tests {
         );
     }
 
+    /// Observation, not a target. An exhausted 32nd main note (key 67) is
+    /// released 1 tick after its note-on at 1080, which is the start of the
+    /// next beat. When that beat plays the same key, its note-on at 1080 sorts
+    /// before the exhausted note's note-off at 1081, and the synthesizer's
+    /// note-off ends every voice on that channel and key, so the following
+    /// note sounds for 1 tick instead of until 1200.
+    #[test]
+    #[ignore = "documents tabthat-ktb item 2; behaviour pending a decision"]
+    fn exhausted_note_release_cuts_a_following_same_pitch_note() {
+        use MidiEventType::{NoteOff, NoteOn};
+        let mut next = Note::new(NoteEffect::default());
+        next.kind = NoteType::Normal;
+        next.value = 3;
+        let next_beat = Beat {
+            start: 1080,
+            duration: Duration {
+                value: 32,
+                ..Default::default()
+            },
+            notes: vec![next],
+            ..Default::default()
+        };
+        let beats = vec![exhausted_32nd_beat(NoteEffect::default()), next_beat];
+        let key_67: Vec<_> = note_events(grace_test_song(beats))
+            .into_iter()
+            .filter(|(_, e)| matches!(e, NoteOn(_, 67, _) | NoteOff(_, 67)))
+            .collect();
+        eprintln!("key 67 events: {key_67:?}");
+        assert_eq!(
+            key_67,
+            [
+                (1080, NoteOn(0, 67, 95)), // exhausted main note
+                (1080, NoteOn(0, 67, 95)), // following beat
+                (1081, NoteOff(0, 67)),    // exhausted note's release ends both
+                (1200, NoteOff(0, 67)),    // following beat's own release
+            ]
+        );
+    }
+
     #[test]
     fn test_midi_events_for_all_files() {
         let test_dir = Path::new("test-files");
