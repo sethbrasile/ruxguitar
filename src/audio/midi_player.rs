@@ -1898,7 +1898,8 @@ mod tests {
     #[test]
     fn renders_four_triplet_attacks_at_their_frame_offsets() {
         const RATE: u32 = 48_000;
-        let font = Arc::new(SoundFont::new(&mut TIMIDITY_SOUND_FONT.as_ref()).unwrap());
+        let mut sf2 = TIMIDITY_SOUND_FONT;
+        let font = Arc::new(SoundFont::new(&mut sf2).unwrap());
         let notes = [(0, 45), (160, 46), (320, 47), (480, 49)];
         let mut events = Vec::new();
         for (i, &(tick, key)) in notes.iter().enumerate() {
@@ -1944,6 +1945,7 @@ mod tests {
                 for buffer in output.chunks_mut(2 * buffer_frames) {
                     render(buffer);
                 }
+                #[allow(clippy::chunks_exact_to_as_chunks)] // Rust 1.75 compatibility
                 let mismatch = output
                     .chunks_exact(2)
                     .enumerate()

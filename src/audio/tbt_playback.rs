@@ -128,7 +128,7 @@ impl TbtPlayback {
     }
 }
 
-fn control_message(
+const fn control_message(
     tick: u32,
     track: usize,
     channel: i32,
@@ -138,7 +138,7 @@ fn control_message(
     MidiEvent::new_midi_message(tick, track, channel, 0xB0, controller, value)
 }
 
-fn program_message(tick: u32, track: usize, channel: i32, program: i32) -> MidiEvent {
+const fn program_message(tick: u32, track: usize, channel: i32, program: i32) -> MidiEvent {
     MidiEvent::new_midi_message(tick, track, channel, 0xC0, program & 0x7f, 0)
 }
 
@@ -184,7 +184,9 @@ pub fn build_tbt_events(playback: &TbtPlayback) -> Result<Vec<MidiEvent>, RuxErr
                 );
             }
         }
-        let mut by_cell: BTreeMap<u32, (Vec<u8>, Vec<usize>, Vec<&TbtAttack>)> = BTreeMap::new();
+        // Per cell: the strings stopped, the tracks and the attacks.
+        type CellEvents<'a> = (Vec<u8>, Vec<usize>, Vec<&'a TbtAttack>);
+        let mut by_cell: BTreeMap<u32, CellEvents> = BTreeMap::new();
         for stop in &timeline.stops {
             by_cell.entry(stop.cell).or_default().0.push(stop.string);
         }

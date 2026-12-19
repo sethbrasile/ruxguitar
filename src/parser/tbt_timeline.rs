@@ -67,7 +67,7 @@ impl ExactTick {
     }
 }
 
-fn gcd(mut a: u128, mut b: u128) -> u128 {
+const fn gcd(mut a: u128, mut b: u128) -> u128 {
     while b != 0 {
         let rem = a % b;
         a = b;
@@ -295,6 +295,7 @@ impl TbtTimeline {
         }
         let whole = tick.numerator / tick.denominator;
         let end = u128::from(self.boundaries.last().unwrap().space) * TICKS_PER_SPACE;
+        #[allow(clippy::manual_is_multiple_of)] // Rust 1.75 compatibility
         if whole > end || (whole == end && tick.numerator % tick.denominator != 0) {
             return Err(invalid("time after score end"));
         }
