@@ -28,8 +28,11 @@ impl PreparedScore {
         Self::from_song_with_tempo(song, first_tempo)
     }
 
-    /// A TabIt score with one synthesizer per track. `events` must be sorted
-    /// by tick and `track_count` must be positive.
+    /// A TabIt score with one synthesizer per track.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the events are out of tick order or `track_count` is zero.
     pub fn from_tbt_events(events: Vec<MidiEvent>, track_count: usize, first_tempo: u32) -> Self {
         Self::new(events, Some(track_count), first_tempo, None)
     }
@@ -60,7 +63,7 @@ impl PreparedScore {
             .collect();
         let messages = events
             .iter()
-            .filter(|event| event.is_midi_message())
+            .filter(|event| event.restores_channel_state())
             .cloned()
             .collect();
         Self {
@@ -112,8 +115,9 @@ impl PreparedScore {
             .map_or(self.first_tempo, |&(_, bpm)| bpm)
     }
 
-    /// The channel messages strictly before `tick`, in score order. Replaying
-    /// them into reset synthesizers gives the channel state at `tick`.
+    /// Program, pitch and controller settings strictly before `tick`, in
+    /// score order. Restoring state skips note messages, hold pedal, all
+    /// sound off and all notes off. Those play only at their original time.
     pub fn state_before(&self, tick: u32) -> &[MidiEvent] {
         let before = self.messages.partition_point(|event| event.tick < tick);
         &self.messages[..before]

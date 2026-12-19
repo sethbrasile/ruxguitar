@@ -20,7 +20,22 @@ impl MidiEvent {
     }
 
     pub const fn is_note_event(&self) -> bool {
-        !self.is_tempo_change() || !self.is_midi_message()
+        matches!(
+            self.event,
+            MidiEventType::NoteOn(..)
+                | MidiEventType::NoteOff(..)
+                | MidiEventType::MidiMessage(_, 0x80 | 0x90, _, _)
+        )
+    }
+
+    /// Channel settings that can be replayed without starting, holding
+    /// or releasing notes. Keep every message in the live event stream.
+    pub(super) const fn restores_channel_state(&self) -> bool {
+        match self.event {
+            MidiEventType::MidiMessage(_, 0xC0 | 0xE0, _, _) => true,
+            MidiEventType::MidiMessage(_, 0xB0, control, _) => !matches!(control, 64 | 120 | 123),
+            _ => false,
+        }
     }
 
     pub const fn new_note_on(

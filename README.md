@@ -15,6 +15,13 @@ The design of the application is described in details in the blog article "[Play
 - Guitar Pro 4 (.gp4)
 - TabIt (.tbt)
 
+## Library features
+
+With default features disabled, the library reads GP4, GP5 and TabIt files
+and builds MIDI events and prepared scores without a device backend.
+Enable `playback` for the native audio player and SoundFont synthesizer.
+The default `app` feature includes playback, the desktop UI and CLI.
+
 ## Usage
 
 ```bash

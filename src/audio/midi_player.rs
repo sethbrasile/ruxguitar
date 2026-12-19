@@ -946,18 +946,11 @@ mod tests {
         render(1);
         assert_eq!(p.tempo(), 245);
 
-        let mut seq = MidiSequencer::new(tempo_score().events().to_vec());
-        seq.set_tick(16_320);
-        let tempo_changes = |events: &[MidiEvent]| {
-            events
-                .iter()
-                .filter(|event| event.is_tempo_change())
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        let first = tempo_changes(seq.get_next_events().unwrap());
-        assert_eq!(first, [MidiEvent::new_tempo_change(16_320, 245)]);
-        assert_eq!(tempo_changes(seq.get_next_events().unwrap()), []);
+        // Remain in this tick. A repeated event would overwrite the marker.
+        p.player_params.lock().unwrap().set_tempo(99);
+        render(1);
+        assert_eq!(p.get_current_tick(), 16_320);
+        assert_eq!(p.tempo(), 99);
     }
 
     /// Program and controller state at 1, changed at 5,000, on a melodic
@@ -1086,7 +1079,12 @@ mod tests {
         p.player_params.lock().unwrap().set_tempo(99);
         p.initialize_voices_if_needed(RATE).unwrap();
         assert_eq!(p.tempo(), 245);
-        assert_eq!(p.synthesizers.lock().unwrap().len(), 1);
+        let mut reference = AudioPlayer::make_synthesizer(default_font(), RATE).unwrap();
+        reference.process_midi_message(0, 0xC0, 30, 0);
+        reference.process_midi_message(0, 0xB0, 7, 20);
+        let mut synths = p.synthesizers.lock().unwrap();
+        assert_eq!(synths.len(), 1);
+        assert!(probe(&mut synths[0]) == probe(&mut reference));
     }
 
     #[test]
