@@ -270,12 +270,20 @@ impl AudioPlayer {
         // Voices are built for an output's sample rate.
         self.synthesizers.lock().unwrap().clear();
         let playing = Arc::new(Mutex::new(false));
-        let callback = output_callback(self, playing.clone(), sample_rate, channels, 0);
+        let failed = Arc::new(AtomicBool::new(false));
+        let callback = output_callback(
+            self,
+            playing.clone(),
+            failed.clone(),
+            sample_rate,
+            channels,
+            0,
+        );
         self.stream = Some(OutputStream {
             stream: None,
             sample_rate,
             playing,
-            failed: Arc::new(AtomicBool::new(false)),
+            failed,
         });
         Box::new(callback)
     }
@@ -352,9 +360,11 @@ impl AudioPlayer {
 
     /// Hold the score at the cursor. Never opens or reopens an output.
     pub fn pause(&mut self) {
+        // A failed output's device is gone: there is no stream to pause.
+        let running = self.is_playing();
         if let Some(output) = &self.stream {
             *output.playing.lock().unwrap() = false;
-            if self.is_playing && !self.keep_ready {
+            if running && !self.keep_ready {
                 if let Some(stream) = &output.stream {
                     if let Err(err) = stream.pause() {
                         log::error!("Failed to pause audio stream: {err}");
@@ -625,14 +635,15 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
     } else {
         0
     };
+    let failed = Arc::new(AtomicBool::new(false));
     let mut render = output_callback(
         player,
         playing.clone(),
+        failed.clone(),
         sample_rate,
         channels,
         warmup_frames * channels,
     );
-    let failed = Arc::new(AtomicBool::new(false));
     let failed_callback = failed.clone();
     let err_fn = move |err| {
         if matches!(err, cpal::StreamError::DeviceNotAvailable) {
@@ -665,6 +676,7 @@ fn new_output_stream(player: &AudioPlayer) -> Result<OutputStream, AudioStreamEr
 fn output_callback(
     player: &AudioPlayer,
     playing: Arc<Mutex<bool>>,
+    failed: Arc<AtomicBool>,
     sample_rate: u32,
     channels: usize,
     warmup_samples: usize,
@@ -678,16 +690,23 @@ fn output_callback(
         sample_rate,
         channels,
     );
-    transport_output(render, playing, warmup_samples)
+    transport_output(render, playing, failed, warmup_samples)
 }
 
+/// The transport gate: `render` runs only while `playing` is set. An output
+/// reported `failed` closes the gate and renders silence, so the cursor
+/// stays where the output was lost.
 fn transport_output(
     mut render: impl FnMut(&mut [f32]),
     playing: Arc<Mutex<bool>>,
+    failed: Arc<AtomicBool>,
     mut warmup_samples: usize,
 ) -> impl FnMut(&mut [f32]) {
     move |output| {
-        let playing = playing.lock().unwrap();
+        let mut playing = playing.lock().unwrap();
+        if failed.load(Ordering::Relaxed) {
+            *playing = false;
+        }
         let silent_count = warmup_samples.min(output.len());
         let (warmup, ready) = output.split_at_mut(silent_count);
         warmup.fill(0.0);
@@ -866,7 +885,8 @@ mod tests {
     // Drive the same frame clock and play/pause gate as the output device.
     // This needs no hardware.
     fn test_renderer(player: &AudioPlayer, playing: Arc<Mutex<bool>>) -> impl FnMut(usize) {
-        let mut callback = output_callback(player, playing, RATE, 1, 0);
+        let mut callback =
+            output_callback(player, playing, Arc::new(AtomicBool::new(false)), RATE, 1, 0);
         move |mut frames| {
             let mut buffer = [0.; 512];
             while frames > 0 {
@@ -1122,6 +1142,7 @@ mod tests {
                 }
             },
             playing.clone(),
+            Arc::new(AtomicBool::new(false)),
             6,
         );
         let mut buf = [f32::NAN; 4];
@@ -1583,6 +1604,38 @@ mod tests {
     }
 
     #[test]
+    fn a_lost_output_closes_the_transport_gate() {
+        let (mut p, mut output) = offline_player(
+            PreparedScore::from_tbt_events(note_grid(1, 9_600), 1, 160),
+            100,
+        );
+        p.play().unwrap();
+        assert!(peak(&render_seconds(&mut output, 1.)) > 1e-2);
+
+        p.mark_output_failed();
+        let tick = p.get_current_tick();
+        // An output that still calls back after its failure renders
+        // silence and does not move the cursor.
+        let after = render_frames(&mut output, 48_000);
+        assert!(after.iter().all(|&s| s == 0.0));
+        assert_eq!(p.get_current_tick(), tick);
+        assert!(!*p.stream.as_ref().unwrap().playing.lock().unwrap());
+        assert!(!p.is_playing());
+        assert!(p.output_failed());
+
+        // Pause keeps the cursor and the report; a new output plays on
+        // from the cursor.
+        p.pause();
+        assert!(p.output_failed());
+        assert_eq!(p.get_current_tick(), tick);
+        let mut output = p.attach_offline_output(RATE, STEREO);
+        p.play().unwrap();
+        assert!(p.is_playing());
+        render_frames(&mut output, 480);
+        assert!(p.get_current_tick() > tick);
+    }
+
+    #[test]
     fn play_refuses_an_output_rate_the_synthesizer_cannot_use() {
         for rate in [8_000, 384_000] {
             let mut p = player(
@@ -1745,7 +1798,14 @@ mod tests {
             // The loop ends quiet. Render the voices themselves: the player's
             // own gate is closed. The run plays on to the score's note-offs.
             p.pause();
-            let mut tail = output_callback(&p, Arc::new(Mutex::new(true)), RATE, 1, 0);
+            let mut tail = output_callback(
+                &p,
+                Arc::new(Mutex::new(true)),
+                Arc::new(AtomicBool::new(false)),
+                RATE,
+                1,
+                0,
+            );
             let mut samples = vec![f32::NAN; 5 * RATE as usize];
             for buffer in samples.chunks_mut(480) {
                 tail(buffer);
